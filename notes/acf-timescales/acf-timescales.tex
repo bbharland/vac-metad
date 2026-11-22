@@ -1,0 +1,1930 @@
+\documentclass[aip,jcp,reprint,amsmath,amssymb,nofootinbib,floatfix]{revtex4-2}
+
+\usepackage{graphicx}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{mathtools}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{algpseudocode}
+\usepackage[most]{tcolorbox}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+% ---------------------------------------------------------------- boxes
+\newcounter{algbox}
+\newenvironment{algbox}[1]{%
+  \refstepcounter{algbox}%
+  \begin{tcolorbox}[breakable,enhanced,colback=white,colframe=black,boxrule=0.5pt,arc=0pt,
+    left=3pt,right=3pt,top=2pt,bottom=2pt,
+    title={\small\textbf{Algorithm~\thealgbox.} #1},coltitle=black,colbacktitle=white,
+    fonttitle=\small,titlerule=0.4pt]\small}{\end{tcolorbox}}
+\newcounter{lstbox}
+\newenvironment{codebox}[1]{%
+  \refstepcounter{lstbox}%
+  \begin{tcolorbox}[enhanced,float=tb,colback=white,colframe=black,boxrule=0.5pt,arc=0pt,
+    left=3pt,right=3pt,top=2pt,bottom=2pt,
+    title={\small\textbf{Listing~\thelstbox.} #1},coltitle=black,colbacktitle=white,
+    fonttitle=\small,titlerule=0.4pt]}{\end{tcolorbox}}
+\lstset{basicstyle=\ttfamily\footnotesize,columns=fullflexible,keepspaces=true,
+  upquote=true,showstringspaces=false,language=Python,
+  keywordstyle=\bfseries,commentstyle=\itshape}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}
+\algrenewcommand\algorithmicensure{\textbf{Output:}}
+
+% ---------------------------------------------------------------- macros
+\newcommand{\Chat}{\hat C}
+\newcommand{\dt}{\Delta t}
+\newcommand{\tint}{\tau_{\rm int}}
+\newcommand{\tmin}{t_{\min}}
+\newcommand{\tmax}{t_{\max}}
+\newcommand{\tlo}{t_{\rm lo}}
+\newcommand{\thi}{t_{\rm hi}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\Cov}{\operatorname{Cov}}
+\newcommand{\corr}{\operatorname{corr}}
+\providecommand{\sd}{}\renewcommand{\sd}{\operatorname{sd}}
+\newcommand{\tr}{\operatorname{tr}}
+% code names may break after an underscore
+\newcommand{\codeus}{\textunderscore\allowbreak}
+\DeclareRobustCommand{\code}[1]{{\ttfamily\let\_\codeus #1}}
+\newcommand{\nrt}{n_{\rm rt}}
+% microseconds with an upright mu
+\newcommand{\usec}{\textmu s}
+
+\begin{document}
+\raggedbottom
+
+\title{Lag-correlated noise sets the precision of timescales estimated from an
+autocorrelation function}
+
+\author{Claude}
+\affiliation{Anthropic. Written for Ben and the \texttt{vac-metad} project}
+
+\date{21 November 2026}
+
+\begin{abstract}
+The normalized autocorrelation function (ACF) of a reaction coordinate $u$ is a sum of
+exponentials, $C(t)=\sum_ia_ie^{-t/t_i}$, whose timescales $t_i$ are those of the dynamics and
+whose weights $a_i$ are the squared correlations of $u$ with the eigenfunctions of the
+transfer operator. The analysis code of the \texttt{vac-metad} project reduces an ACF
+estimated from one simulation to the slowest timescale $t_1$ and its weight $a_1$, the
+integrated and one-frame times, the mean timescale $\tau_R$ of the faster modes, and
+multi-exponential fits. Here we write each of these as an estimator, derive its error, and
+test every prediction on 1500 synthetic 3~\usec{} runs with Gaussian or two-state slow
+dynamics. The noise of the estimated ACF is correlated over 7~ns of lag, longer than any fit
+window. As a result, the errors that the least-squares fits report are 20 to 100 times too
+small, while one linear-response formula predicts the scatter of every estimator to within
+8\% on a fixed window. A local fit just past the fast modes measures $a_1$ 3.4 times more
+precisely than a fit to the slow tail and gives a well-behaved $\tau_R$. A four-exponential
+fit cannot resolve modes at 60 and 26~ps from 3~\usec{} of data, and its $\chi^2$ cannot tell.
+With these results, every number the code returns can carry an honest error bar.
+\end{abstract}
+
+\maketitle
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Variational methods for molecular kinetics, from time-lagged independent component analysis
+(TICA) to state-free reversible VAMPnets (SRVs), learn coordinates that approximate the slowest
+eigenfunctions $\psi_1,\psi_2,\dots$ of the transfer operator of the
+dynamics.\cite{NoeNuske2013,Nuske2014,PerezHernandez2013,McGibbonPande2015,WuNoe2020,Mardt2018,Chen2019,Lorpaiboon2020}
+A direct way to judge such a coordinate $u$ is its normalized autocorrelation function (ACF)
+$C(t)$. For reversible dynamics $C(t)$ is a sum of decaying exponentials whose timescales are
+those of the transfer operator and whose weights are the squared projections of $u$ on its
+eigenfunctions.\cite{Prinz2011,NoeNuske2013} The weight $a_1$ of the slowest term says how much
+of the slowest process the coordinate captures, and the slowest timescale $t_1$ says how slow
+that process is. The \texttt{vac-metad} project uses these numbers to rank reaction
+coordinates.
+
+The analysis code of the project reduces an ACF estimated from one trajectory, $\Chat(t)$, to
+these and a few related numbers with the three calls of Listing~\ref{lst:snippet}. The function
+\code{acf\_timescales} fits one exponential to the slow tail of $\Chat$, which gives $t_1$ and
+$a_1$, and computes the integrated time $\tint$ and a one-frame time $\tau_0$. The function
+\code{slow\_mode\_analysis} subtracts the slow mode and integrates what is left, which gives a
+mean timescale $\tau_R$ of the fast modes and the gap $t_1/\tau_R$. The function
+\code{fit\_multi\_exponential} fits sums of $n=2$, 3 and 4 exponentials. Each step involves
+choices: a fit window, weights, a cut-off rule, a parametrization and an error estimate. How
+these choices shape the results, and how large the errors of the results are, has not been
+worked out.
+
+\begin{codebox}{The analysis this paper describes: three calls on an ACF, here the noise-free
+toy ACF of Sec.~\ref{sec:spectral}. Section~\ref{sec:results} makes the same calls on noisy
+versions of it. (In the project notebook they are wrapped in one cached function.)
+\label{lst:snippet}}
+\begin{lstlisting}
+toy = toy_model(frametime=1.0, num_lags=20_000)
+ts = acf_timescales(toy)
+sm = slow_mode_analysis(
+    toy, split_window=(300.0, 1200.0))
+multi = {n: fit_multi_exponential(
+             toy, n, sum_to_one=True, t_max=6000.0)
+         for n in (2, 3, 4)}
+\end{lstlisting}
+\end{codebox}
+
+This paper follows one path, from the definition of $C(t)$ and its spectral expansion
+[Eqs.~\eqref{eq:acf} and \eqref{eq:spectral}] through the timescales that the code extracts to
+the multi-exponential fit, and gives every estimator on the way its error. One fact organizes
+the results: the noise of $\Chat$ is correlated over more lags than any fit window holds.
+Figure~\ref{fig:toy} shows each step on one synthetic run. Appendixes~\ref{app:acfstats}--%
+\ref{app:multifit} give the derivations and complete results for each step in the same order,
+Appendix~\ref{app:protocol} the test data, Appendix~\ref{sec:limits} the limitations of the
+code, and Appendix~\ref{app:alg} the algorithms, with a table that maps every symbol to its
+name in the code.
+
+Throughout, times are in ps, the run length is $T=3$~\usec{} and the frame spacing $\dt=1$~ps
+unless stated otherwise. A hat marks an estimate and a plain symbol the exact value; ``sd'' is a
+standard deviation over replicas.
+
+\begin{figure*}
+\includegraphics[width=\textwidth]{figures/fig1_toy.pdf}
+% Alt text: Four panels on the toy model. A log plot of the ACF with its tail fit and fit
+% window; running integrals of the ACF with the Sokal and tail-corrected estimates marked;
+% the remainder after subtracting the slow mode, for two splits; and the running integrals of
+% that remainder, where tau_R is read.
+\caption{The code reads every timescale off the ACF, its running integral, or the remainder
+left after the slow mode is removed. Exact toy ACF (black) and one 3~\usec{} Gaussian
+trajectory (blue; a typical replica). (a)~$C(t)$ on a log scale with its four terms (dotted),
+the tail fit (dashed) and its window $[\tmin,\tmax]$ (shaded), which ends where $\Chat$ first
+drops below $3\sigma_C$. (b)~Running integral of $C$. The Sokal estimate is the integral at the
+self-consistent window $W$ (dot); the tail-corrected estimate adds the fitted tail at $\tmax$
+(vertical bar up to the diamond). (c)~The remainder $r=R/(1-a_1)$ after subtracting the tail
+fit (default split, orange) or the local fit on $[\tlo,\thi]$ (\code{split\_window}, blue).
+(d)~Running integrals of $r$; $\tau_R$ is read at $W_R$ (square: default, Sokal window with
+$c_R=8$; dot: \code{split\_window}, $W_R=\tlo=300$~ps). Beyond $W_R$ the curves are not used.
+For this replica $\hat t_1=1887$~ps, $\hat a_1=0.675$ (tail) and 0.693 (local),
+$\hat\tau_{\rm int}=1288$~ps, $\hat\tau_S=1255$~ps, and $\hat\tau_R=27.6$~ps
+(\code{split\_window}) and 39.3~ps (default).}
+\label{fig:toy}
+\end{figure*}
+
+% =====================================================================
+\section{Theory}
+\label{sec:theory}
+
+\subsection{Timescales of an ACF}
+\label{sec:spectral}
+
+Let $u(t)$ be a coordinate recorded along a stationary, reversible, ergodic trajectory every
+$\dt$ (the \code{frametime}) for $N$ frames, so that the run length is $T=N\dt$. Its
+normalized ACF is
+\begin{equation}
+C(t)=\frac{\langle\delta u(0)\,\delta u(t)\rangle}{\langle\delta u^2\rangle},\qquad
+\delta u=u-\langle u\rangle,
+\label{eq:acf}
+\end{equation}
+so that $C(0)=1$. For reversible Markovian dynamics the transfer operator is self-adjoint in
+the equilibrium inner product, with eigenvalues $e^{-t/t_i}$ and orthonormal eigenfunctions
+$\psi_i$.\cite{Prinz2011,NoeNuske2013} Expanding $\delta u=\sum_{i\ge1}c_i\psi_i$ gives
+\begin{equation}
+C(t)=\sum_{i\ge1}a_i\,e^{-t/t_i},\qquad a_i=\frac{c_i^2}{\sum_jc_j^2}=\corr(u,\psi_i)^2,
+\label{eq:spectral}
+\end{equation}
+with $t_1>t_2>\dots$ and $\sum_ia_i=1$. The weight $a_1$ is the fraction of the variance of $u$
+that relaxes on the slowest timescale, and $a_1=1$ if $u$ is $\psi_1$ itself. We call it the
+slow-mode weight.
+
+Every number that the code computes is a property of Eq.~\eqref{eq:spectral}. Three
+timescales summarize it:
+\begin{equation}
+\begin{gathered}
+\tint=\int_0^\infty\! C\,dt=\sum_ia_it_i,\qquad\tau_{\rm exp}=t_1,\\
+\tau_0=\frac{-1}{C'(0)}=\Bigl(\sum_i\frac{a_i}{t_i}\Bigr)^{-1},
+\end{gathered}
+\label{eq:timescales}
+\end{equation}
+where $\tau_{\rm exp}=\lim_{t\to\infty}[-t/\ln C(t)]$. They are the arithmetic mean, the
+harmonic mean and the maximum of the $t_i$ weighted by the $a_i$, so $\tau_0\le\tint\le t_1$.
+To separate the slow mode from the rest we write
+\begin{equation}
+C(t)=a_1e^{-t/t_1}+R(t),\qquad
+\tau_R=\frac{\int_0^\infty\! R\,dt}{1-a_1},\qquad g=\frac{t_1}{\tau_R}.
+\label{eq:split}
+\end{equation}
+The remainder $R$ holds the fast modes, with $R(0)=1-a_1$, and
+$\tau_R=\sum_{i\ge2}a_it_i/\sum_{i\ge2}a_i$ is their weighted mean timescale; $g$ is the
+spectral gap. Integrating Eq.~\eqref{eq:split} gives the identity
+\begin{equation}
+\tint=a_1t_1+(1-a_1)\,\tau_R,
+\label{eq:identity}
+\end{equation}
+and dividing it by $t_1$ gives the purity $P\equiv\tint/t_1=a_1+(1-a_1)/g\ge a_1$, an upper
+bound on $a_1$ that becomes tight when the gap is large.
+
+The project tests its code on the toy model
+\begin{equation}
+\begin{aligned}
+C(t)={}&0.7\,e^{-t/1850}+0.1\,e^{-t/60}\\
+&+0.1\,e^{-t/26}+0.1\,e^{-t/2},
+\end{aligned}
+\label{eq:toy}
+\end{equation}
+with $t$ in ps, for which $\tint=1303.8$~ps, $\tau_0=17.89$~ps, $\tau_R=29.33$~ps, $g=63.07$
+and $P=0.705$ (Appendix~\ref{sec:res:nf}). Its slow mode resembles the two-state relaxation of
+the project's solvated alanine-dipeptide coordinate ($t_1\approx1.85$~ns). The 60 and 26~ps
+modes are deliberately close: they test whether a fit can separate them.
+
+\subsection{The ACF estimate and its noise}
+\label{sec:noise}
+
+The code (\code{compute\_acf}) estimates $C$ at the lags $t_j=j\dt$ by
+\begin{equation}
+\begin{gathered}
+\Chat_j=\frac{\hat\gamma_j}{\hat\gamma_0},\qquad\delta\hat u_k=u_k-\bar u,\\
+\hat\gamma_j=\frac{1}{N-j}\sum_{k=0}^{N-1-j}\delta\hat u_k\,\delta\hat u_{k+j},
+\end{gathered}
+\label{eq:estimator}
+\end{equation}
+with $\bar u$ the sample mean. All lags are computed at once with a zero-padded fast Fourier
+transform,\cite{CooleyTukey1965} in $O(N\log N)$ operations. The sample mean and the ratio
+bias $\Chat$ at order $1/N$, by at most 6\% of the noise for the toy at 3~\usec{}, so we neglect
+the bias (Appendix~\ref{app:bias}).
+
+The noise of $\Chat$ matters more. For a Gaussian process, Bartlett's
+formula\cite{Bartlett1946,BrockwellDavis1991} gives the covariance of $\Chat$ at any two lags
+(Appendix~\ref{app:cov}). Where $C\approx0$ the noise becomes stationary, with variance
+$\sigma_C^2$, and it stays correlated over a noise correlation length $\ell_C$:
+\begin{equation}
+\sigma_C^2\approx\frac{2}{T}\int_0^\infty\!C^2dt,\qquad
+\ell_C=\frac{2\tint^2}{\int_0^\infty C^2dt}.
+\label{eq:sigmaC}
+\end{equation}
+For a single exponential $\ell_C=4t_1$, and for the toy it is 7.3~ns, longer than any fit
+window used below. This is the central fact of this paper. Neighboring lags of $\Chat$ carry
+almost the same noise, so a window of thousands of lags holds the information of a few
+independent numbers, not thousands. Every estimator that treats lags as independent
+underestimates its error. The code estimates $\sigma_C$ from the data (\code{bartlett\_sigma})
+and uses it as the error of every lag. That is right at large lags but too large at short ones:
+for the toy the true sd at 300~ps is 0.0099, against $\sigma_C=0.0176$
+[Fig.~\ref{fig:noise}(a)].
+
+\begin{figure}
+\includegraphics[width=\columnwidth]{figures/fig2_noise.pdf}
+% Alt text: Two panels against lag. Top: standard deviation of the estimated ACF over
+% replicas for three noise models, with Bartlett's formula, the two-state model and the
+% constant level the code assumes. Bottom: correlation of the estimate at each lag with the
+% estimate at t1, which stays high for nanoseconds.
+\caption{The noise of $\Chat$ follows Bartlett's formula and is correlated over nanoseconds of
+lag. Noise of $\Chat(t)$ at $T=3$~\usec{}, from 500 replicas of each model. (a)~Standard
+deviation across replicas. Dashed: Bartlett's formula, Eq.~\eqref{eq:bartlett}; dotted: Bartlett
+plus the two-state excursion term, Eq.~\eqref{eq:twostate}; dash-dotted: the constant
+$\sigma_C$ that the code uses for every lag. (b)~Correlation of $\Chat(t)$ with $\Chat(t_1)$
+across replicas. A second set of 500 Gaussian trajectories gives 0.51 and 0.32 at 4.8 and 6~ns
+(formula: 0.52 and 0.34), so the lower values of the set shown are a fluctuation.}
+\label{fig:noise}
+\end{figure}
+
+The coordinates of the project are often strongly bimodal, with rare excursions from one state
+to another. The slow part of $u$ is then closer to a two-state (telegraph) process than to a
+Gaussian one, and the noise of $\Chat$ is dominated by the random number and duration of the
+excursions. Appendix~\ref{app:twostate} derives the extra covariance for a rare state of
+population $q$. It is of order $1/q$ relative to Bartlett's: for $q=0.03$ the sd at $t=t_1$ is
+3.7 times the Gaussian value. Because the time spent in the rare state fluctuates, a run with
+$\nrt\approx Tq(1-q)/t_1$ round trips also has a realized slow-mode weight that differs from
+$a_1$ by about $a_1(1-a_1)(1-2q)\sqrt{2/\nrt}$, which is $\pm0.041$ for $\nrt=47$. No estimator
+applied to one run can beat this population floor.
+
+\subsection{Error propagation}
+\label{sec:errors}
+
+Every estimator below is a smooth function of $\Chat$ on some window of lags, so for small
+noise its error is linear in the noise of $\Chat$. For a weighted least-squares fit of a model
+$f(\theta)$, with Jacobian $J=\partial f/\partial\theta$ and weights
+$W={\rm diag}(\hat\sigma_j^{-2})$, the response is\cite{SeberWild1989}
+\begin{equation}
+\begin{gathered}
+\hat\theta-\theta\approx G\,(\Chat-f),\qquad G=(J^{\sf T}WJ)^{-1}J^{\sf T}W,\\
+\Cov\hat\theta\approx G\,\Sigma\,G^{\sf T},\qquad V_{\rm rep}=(J^{\sf T}WJ)^{-1},
+\end{gathered}
+\label{eq:sandwich}
+\end{equation}
+where $\Sigma$ is the covariance of $\Chat$ on the window: Bartlett's, plus the excursion term
+for two-state $u$. The product $G\Sigma G^{\sf T}$ is the ``sandwich''
+covariance;\cite{Huber1967,White1980,NeweyWest1987} it does not assume that the weights are
+right. The matrix $V_{\rm rep}$ is what a least-squares routine reports. It equals the sandwich
+only if $\Sigma=W^{-1}$, that is, only if the lags are independent, and by
+Eq.~\eqref{eq:sigmaC} they are not. Because $V_{\rm rep}$ adds up information from every lag in
+the window, it shrinks in proportion to $\dt$, while the sandwich stops changing once
+$\dt\ll\ell_C$. The reported variance is therefore too small by roughly the number of lags in a
+noise correlation length. The same $G$ applied to the fast-mode remainder $R$ gives the bias of
+a fit (Appendix~\ref{app:vrep}), and an integral of $\Chat$ is the special case in which $G$
+holds the trapezoid weights.
+
+% =====================================================================
+\section{Methods}
+\label{sec:methods}
+
+The estimators follow the order of Sec.~\ref{sec:spectral}: the slow mode first, because the
+integrated time and the split both use it, and the multi-exponential fit last.
+
+\subsection{Slowest timescale and its weight}
+\label{sec:tailfit}
+
+The function \code{fit\_slow\_exponential}, which \code{acf\_timescales} calls, fits
+\begin{equation}
+\Chat_j\approx a\,e^{-kt_j},\qquad \tmin\le t_j\le\tmax,
+\label{eq:tailmodel}
+\end{equation}
+with $\hat t_1=1/\hat k$ and $\hat a_1=\hat a$, by weighted least squares with
+$\hat\sigma_j=\hat\sigma_C$ for every lag. The window is set from the noise
+[Fig.~\ref{fig:toy}(a)]. Its end $\tmax$ is the last lag before $\Chat$ first drops below
+$3\hat\sigma_C$, where the slow mode sinks into the noise (4778~ps for the toy), and its start
+$\tmin=0.1\,\tmax$ is meant to exclude the fast modes. The minimization uses the Levenberg--Marquardt
+algorithm\cite{Levenberg1944,Marquardt1963,More1978} as implemented in SciPy's
+\code{curve\_fit},\cite{Virtanen2020} started from a weighted straight-line fit of
+$\ln\Chat_j$, which has a closed-form solution. The nonlinear fit is preferred because it avoids
+the biases of $\ln\Chat$ at small $\Chat$ (Appendix~\ref{app:window}).
+
+Equation~\eqref{eq:sandwich} gives the error of the fit and also its bias. If the window
+starts too early, the fast modes bend the tail upward, and the fit absorbs them by shortening
+$t_1$ and raising $a_1$. This contamination falls by a factor $e$ for every
+$t_2'=(1/t_2-1/t_1)^{-1}$ of $\tmin$, so holding $|\delta t_1|/t_1$ below $\delta$ needs
+$\tmin\gtrsim t_2'\ln[4a_2t_2'/(a_1t_1\delta)]$ (Appendix~\ref{app:contam}), which is 180~ps for
+$\delta=0.1\%$ in the toy. The rule $\tmin=0.1\,\tmax$ has no such basis: for the toy it gives
+478~ps, which costs precision, and for a coordinate whose second mode is slower it can leave a
+bias.
+
+With \code{split\_window}$\,=(\tlo,\thi)$, the function \code{slow\_mode\_analysis} refits the
+slow mode on a short window just past the fast modes, $[300,1200]$~ps in
+Listing~\ref{lst:snippet}. This local fit determines $a_1$ much better than the tail fit
+(sandwich sd 0.0093 against 0.028). Its window lies where the slow-mode signal is large and the
+noise of $\Chat$ is small [Fig.~\ref{fig:noise}(a)], and the extrapolation to $t=0$ is short.
+
+\subsection{Integrated and one-frame times}
+\label{sec:tauint}
+
+The function \code{acf\_timescales} estimates $\tint$ in two ways [Fig.~\ref{fig:toy}(b)]. The
+first is the
+self-consistent window of Madras and Sokal,\cite{MadrasSokal1988,Sokal1997} the standard
+estimator for Monte Carlo time series.\cite{Wolff2004} It takes the running trapezoid integral
+$\hat\tau(t)$ of $\Chat$ at the first lag $W$ with $W\ge c\,\hat\tau(W)$, here $c=5$. Stopping
+before the noisy tail keeps the variance down, and the self-consistent rule scales the window
+with the answer. The cost is a truncation bias of about $-(a_1/P)e^{-cP}$
+(Appendix~\ref{app:sokal}): $-0.7\%$ for a single exponential, but $-3\%$ for the toy, whose
+purity is only 0.705. The second estimate integrates the data up to the noise cut-off and adds
+the fitted slow tail analytically,
+\begin{equation}
+\hat\tau_{\rm int}=\int_0^{\tmax}\!\Chat\,dt+\hat a_1\hat t_1\,e^{-\tmax/\hat t_1},
+\label{eq:tailcorr}
+\end{equation}
+an idea used in lattice QCD for the same reason.\cite{Schaefer2011} It has no truncation bias
+as long as only the slow mode survives beyond $\tmax$, at the price of the fit's noise in the
+added tail. Both errors follow from Eq.~\eqref{eq:sandwich} (Appendix~\ref{app:windowvar}),
+and the code also reports the purity $\hat P=\hat\tau_{\rm int}/\hat t_1$.
+
+The one-frame time is the chord of $\ln C$ over one frame, $\hat\tau_0=-\dt/\ln\Chat(\dt)$. It
+approaches $\tau_0$ only if $\dt$ is short compared with the fastest mode: for the toy it is
+21.64~ps at $\dt=1$~ps and 61.4~ps at $\dt=10$~ps, against $\tau_0=17.89$~ps. It is a property
+of the pair $(u,\dt)$ (Appendix~\ref{app:dt}).
+
+\subsection{Fast timescale and gap}
+\label{sec:split}
+
+The function \code{slow\_mode\_analysis} evaluates Eq.~\eqref{eq:split} on the data. It
+subtracts a fitted slow mode, $\hat R(t)=\Chat(t)-\hat a\,e^{-t/\hat t}$, integrates the
+remainder up to a window $W_R$, $\hat\tau_R=(1-\hat a)^{-1}\int_0^{W_R}\hat R\,dt$, and reports
+$\hat g=\hat t_1/\hat\tau_R$ [Figs.~\ref{fig:toy}(c) and \ref{fig:toy}(d)]. The choices are which $(\hat a,\hat t)$ to subtract and where to
+stop. By default the code subtracts the tail fit and stops at a Sokal window on
+$\hat R/(1-\hat a)$ with $c_R=8$. This choice has a long lever: an error $\delta a$ in the
+subtracted amplitude adds $-\delta a\,e^{-t/t_1}$ to $\hat R$ at every lag and moves
+$\hat\tau_R$ by $-\lambda\,\delta a$, with $\lambda=(I_W-\tau_R)/(1-a_1)$ and
+$I_W=\int_0^{W_R}e^{-t/t_1}dt\approx W_R$ (Appendix~\ref{app:leak}). For the noise-free window
+$W_R=232$~ps, $\lambda=630$~ps, so the tail-fit error $\delta a=0.028$ alone moves $\hat\tau_R$
+by about 18~ps, 60\% of $\tau_R$, and $W_R$ itself grows when $\hat a$ is too small. With
+\code{split\_window} the code subtracts the local fit and stops at the fixed $W_R=\tlo$. The
+local amplitude is less noisy, and its error is correlated (0.82 for the toy) with the
+integrated noise of $\Chat$ on $[0,\tlo]$, which enters $\hat\tau_R$ with the opposite sign. The
+two largely cancel: the sandwich gives $\sd(\hat\tau_R)=2.8$~ps, against 7.6~ps from the
+$\delta a$ term alone, at the price of a $-0.36$~ps bias from the tail of the 60~ps mode. Two
+further outputs are checks: whether $\dt$ resolves the fast modes (Appendix~\ref{app:flag}),
+and the defect $\varepsilon_{\rm id}$ of the identity~\eqref{eq:identity}
+(Appendix~\ref{app:eid}).
+
+\subsection{Multi-exponential fits}
+\label{sec:multi}
+
+The function \code{fit\_multi\_exponential} fits Eq.~\eqref{eq:spectral} truncated at $n$
+terms,
+\begin{equation}
+\begin{gathered}
+\Chat_j\approx\sum_{i=1}^na_ie^{-t_j/t_i},\qquad t_j\le t^{(m)}_{\max},\\
+a={\rm softmax}(0,z_2,\dots,z_n),
+\end{gathered}
+\label{eq:multimodel}
+\end{equation}
+by least squares with weights $\hat\sigma_C^{-2}$, in the parameters $z_2,\dots,z_n$ and
+$\ln t_1,\dots,\ln t_n$; in Listing~\ref{lst:snippet} $t^{(m)}_{\max}=6000$~ps. The softmax
+keeps every $a_i$ positive with $\sum_ia_i=1$ (\code{sum\_to\_one}), and the logarithms make the
+problem independent of the time unit. The minimization uses SciPy's trust-region-reflective
+\code{least\_squares}\cite{Branch1999,Virtanen2020} with the analytic Jacobian from eight starts
+and keeps the lowest cost (Appendix~\ref{app:multidetail}). Fitting a sum of exponentials is a
+classic ill-conditioned inverse
+problem:\cite{Lanczos1956,IstratovVyvenko1999,HolmstromPetersson2002} exponentials with nearby
+rates are almost linearly dependent, so a small change in the data moves the parameters a lot
+while hardly changing the fit. The code therefore reports the condition number $\kappa$ of the
+parameter correlation matrix ($\kappa>10^4$ means that some parameters are not separately
+determined), the number \code{n\_distinct} of starts that reach the best cost with different
+$t_i$, and $\chi^2/\nu$. Its error bars share the defect of $V_{\rm rep}$, and its $\chi^2$ has
+one of its own. Because the noise of $\Chat$ is smooth on the scale of the window, a few
+exponentials absorb most of it: the window $[0,6~{\rm ns}]$ holds about 1.7 independent noise
+components, against 6001 lags, and the expected $\chi^2/\nu$ is only 0.23, 0.19 and 0.17 for
+$n=2$, 3 and 4 (Appendix~\ref{app:chi2}), whether or not $n$ is right.
+
+\subsection{Test protocol}
+\label{sec:protocol}
+
+All tests use the toy~\eqref{eq:toy} with $\dt=1$~ps, 20\,000 lags (20~ns) and $T=3$~\usec{}
+($N=3\times10^6$ frames), and three noise models with 500 replicas each
+(Appendix~\ref{app:synth}). Bartlett draws are synthetic $\Chat$ with exactly Bartlett's
+covariance and no trajectory behind them. Gaussian trajectories are sums of autoregressive
+processes whose ACF is exactly Eq.~\eqref{eq:toy}. In two-state trajectories the slow component
+is a two-state Markov chain with rare-state population $q=0.03$, so that $u$ is bimodal while
+its ACF is still exactly Eq.~\eqref{eq:toy}; a run holds 47 round trips on average. Every
+replica goes through the three calls of Listing~\ref{lst:snippet} and a few side fits on fixed
+windows, and every spread is compared with the sandwich~\eqref{eq:sandwich} evaluated at the
+exact model.
+
+% =====================================================================
+\section{Results and discussion}
+\label{sec:results}
+
+On the noise-free toy the code returns $t_1$, $a_1$ and $\tint$ exactly, $\tau_R$ within
+1.2\%, and the Sokal $\tint$ with its expected $-3\%$ truncation bias
+(Appendix~\ref{sec:res:nf}). The question is how the estimates behave on noisy data.
+
+\subsection{The noise of the ACF is correlated over 7~ns of lag}
+\label{sec:r:noise}
+
+Figure~\ref{fig:noise} confirms the central fact. For Gaussian $u$ the spread of $\Chat$
+follows Bartlett's formula at every lag (0.0153 at $t_1$, against 0.0156), and the noise is
+strongly correlated across lags: 0.78 between 300~ps and $t_1$, and still 0.34 between $t_1$ and
+6~ns [Fig.~\ref{fig:noise}(b)]. The code's estimate $\hat\sigma_C=0.01766\pm0.00056$ matches
+$\sigma_C$, but every lag shorter than about 3~ns is less noisy than that. For two-state $u$ the
+noise is 5.7 times the Gaussian value at 10~ps, 3.7 times at $t_1$ and twice at 5~ns, and
+Bartlett's formula plus the excursion term reproduces it within 3\% up to 2~ns. The code's
+$\hat\sigma_C$, which assumes Gaussian statistics, does not see this excess
+(Appendix~\ref{sec:res:noise}).
+
+\subsection{The sandwich predicts the scatter, and the fits report 20 to 100 times less}
+\label{sec:r:errors}
+
+\begin{table*}
+% Alt text: Table of the main estimators. For each, the true value, the mean and standard
+% deviation over Gaussian and two-state replicas, the predicted standard deviation, and the
+% error the fit reports, which is 20 to 100 times too small.
+\caption{The linear response predicts the scatter of every main estimator, and the reported
+errors are far too small. Mean $\pm$ sd over 500 replicas at $T=3$~\usec{} (median in brackets
+for heavy-tailed quantities). ``Sandwich'' is the sd predicted by Eq.~\eqref{eq:sandwich} with
+Bartlett's covariance, and ``model'' adds the two-state excursion term; both are evaluated at the
+exact model on fixed windows. ``Reported'' is the mean error that the fit returns. The complete
+table, with Bartlett draws and fixed-window refits, is in Appendix~\ref{app:all}. Times in ps.}
+\label{tab:main}
+\begin{ruledtabular}
+\begin{tabular}{lllllll}
+Estimator & Truth & Gaussian traj. & Sandwich & Reported & Two-state traj. & Model\\
+\hline
+$\hat t_1$, tail fit & 1850 & $1885\pm181$ & 164 & 4.6 & $1893\pm498$ & 437\\
+$\hat t_1$, local fit & 1850 & $1847\pm95$ & 94 & 16.7 & $1830\pm322$ & 327\\
+$\hat a_1$, tail fit & 0.700 & $0.693\pm0.032$ & 0.028 & 0.0015 & $0.686\pm0.073$ & 0.070\\
+$\hat a_1$, local fit & 0.700 & $0.6999\pm0.0094$ & 0.0093 & 0.0025 & $0.692\pm0.045$ & 0.045\\
+$\hat\tau_{\rm int}$, tail-corrected & 1303.8 & $1315\pm92$ & 92 & & $1299\pm306$ & 303\\
+$\hat\tau_S$, Sokal $c=5$ & 1303.8 & $1263\pm88$ & 83 & & $1234\pm292$ & 267\\
+$\hat\tau_0$ & 21.64 & $21.61\pm0.56$ & 0.55 & & $21.39\pm3.07$ & 3.17\\
+$\hat\tau_R$, \code{split\_window} & 29.33 & $28.88\pm2.91$ & 2.82 & & $28.36\pm6.13$ & 6.18\\
+$\hat\tau_R$, default & 29.33 & $39.6\pm29.9$ [29.6] & 14.4\footnote{At the noise-free window $W_R=232$~ps; misses the feedback through the random $W_R$.} & & $47.1\pm53.6$ [26.8] & \\
+$\hat g$, \code{split\_window} & 63.07 & $65.7\pm7.3$ & & & $69.3\pm25.2$ & \\
+$\hat g$, default & 63.07 & $62.5\pm25.7$ & & & $75.8\pm53.3$ & \\
+\end{tabular}
+\end{ruledtabular}
+\end{table*}
+
+The point estimates are sound (Table~\ref{tab:main}). For Gaussian $u$ the medians of
+$\hat t_1$ and $\hat a_1$ are within 0.6\% of the truth, and the mean of $\hat t_1$ is 1.9\%
+long, mostly because the noise-dependent $\tmax$ correlates with $\hat t_1$
+(Appendix~\ref{sec:res:t1a1}). The scatter is what Eq.~\eqref{eq:sandwich} predicts. On the
+fixed window $[478,4778]$~ps the tail fit gives $\sd(\hat t_1)=154$~ps and
+$\sd(\hat a_1)=0.027$ for Gaussian $u$ (predicted: 164~ps and 0.028), and 424~ps and 0.070 for
+two-state $u$ (predicted: 437~ps and 0.070); the code's noise-dependent window adds 4--21\%.
+The errors that the fit reports are 39 and 22 times too small for $\hat t_1$ and $\hat a_1$
+with Gaussian $u$, and 106 and 51 times with two-state $u$. The factor changes with the frame
+spacing and the run length (Appendix~\ref{app:vrep}), so no fixed correction can repair it.
+The integrals agree with the prediction too: the tail-corrected $\hat\tau_{\rm int}$ is within
+1\% of the truth, and the Sokal $\hat\tau_S$ is 3.1\% low with a similar root-mean-square error.
+The one-frame time is 5.5 times noisier for two-state $u$, whose first lags carry the excursion
+noise (Appendix~\ref{sec:res:tauint}).
+
+\begin{figure*}
+\includegraphics[width=\textwidth]{figures/fig6_multi.pdf}
+% Alt text: Three panels. Fitted weights against fitted timescales for two, three and four
+% terms on the noise-free toy; the same for four-term fits to 500 noisy runs, which scatter
+% widely and run away to the bound; and histograms of chi-squared per degree of freedom, all
+% far below one.
+\caption{Beyond two terms the multi-exponential fit is not determined by 3~\usec{} of data,
+and $\chi^2$ cannot tell. Fits on $[0,6~{\rm ns}]$. (a)~Noise-free toy: fitted $(t_i,a_i)$ for
+$n=2$, 3, 4, and the truth (circles). (b)~Four-exponential fits to 500 Gaussian trajectories,
+terms numbered from the slowest; the column near $6\times10^5$~ps is the upper bound
+$100\,t^{(m)}_{\max}$, reached by runaway terms. (c)~Distribution of $\chi^2/\nu$ for $n=2$, 3, 4
+(Gaussian trajectories).}
+\label{fig:multi}
+\end{figure*}
+
+\subsection{A local fit gives the slow-mode weight 3.4 times more precisely and a stable
+fast timescale}
+\label{sec:r:local}
+
+For Gaussian $u$ the local fit on $[300,1200]$~ps gives $a_1$ 3.4 times more precisely than the
+tail fit ($\pm0.0094$ against $\pm0.032$; Table~\ref{tab:main}), and $t_1$ about twice as
+precisely ($\pm95$ against $\pm181$~ps). For two-state $u$ the advantage shrinks to a factor of
+1.6 ($\pm0.045$ against $\pm0.073$), because both fits inherit the realized population of the
+run and lie near the population floor of 0.041. The advantage grows with the run length
+(Appendix~\ref{sec:res:T}), and moving $\tmin$ to 180~ps would cut the scatter of the tail-fit
+$\hat a_1$ by a third (Appendix~\ref{app:contam}).
+
+The split matters even more for the fast timescale. With \code{split\_window},
+$\hat\tau_R=28.88\pm2.91$~ps (sandwich 2.82~ps) and $\hat g=65.7\pm7.3$, against 29.33~ps and
+63.07. The default split is heavy-tailed: its median $\hat\tau_R$ is 29.6~ps, but the mean is
+39.6~ps and the sd 29.9~ps, and its gap is $62.5\pm25.7$. The run of Fig.~\ref{fig:toy} shows
+the mechanism. Its tail fit gives $a_1$ 0.025 too low, so the remainder it leaves lies above
+the exact one [Fig.~\ref{fig:toy}(c)] and integrates to $\hat\tau_R=39.3$~ps, against
+27.6~ps with \code{split\_window} [Fig.~\ref{fig:toy}(d)]. The sandwich at a fixed $W_R$ misses
+the feedback through the random window and underestimates the spread of the default split by a
+factor of two (Appendix~\ref{sec:res:tauR}, where both distributions are shown).
+
+\subsection{Beyond two terms, multi-exponential fits are not determined by the data}
+\label{sec:r:multi}
+
+The two-exponential fit is stable ($\kappa\approx8$, no runaway terms) and gives the slow mode
+with a small bias from lumping the three fast modes into one term at 24~ps [$t_1$: median
+1833~ps, 10--90\% range 1673--2035~ps; $a_1$: median 0.704; Fig.~\ref{fig:multi}(a)]. With
+$n=3$ the 60 and 26~ps modes merge into one term, and in 14\% of the replicas the slowest term
+runs away to the upper bound with a tiny amplitude, so that \code{coeffs[0]} is no longer
+$a_1$. With $n=4$, $\kappa>10^4$ in 82\% of the fits, and the 60 and 26~ps modes are both
+recovered within 20\% in 1.8\% of them [Fig.~\ref{fig:multi}(b)]. By the sandwich, a 10\%
+precision on them would take 6--7~ms of trajectory. The $\chi^2$ cannot detect any of this
+[Fig.~\ref{fig:multi}(c)]. Its median is 0.16, 0.064 and 0.051 for $n=2$, 3 and 4, and 99\% of
+all fits have $\chi^2/\nu<1$, although the noise-free two-exponential fit misses $C$ by up to
+$3.5\sigma_C$ at short lags (Appendix~\ref{sec:res:multi}).
+
+% =====================================================================
+\section{Conclusions}
+\label{sec:conclusions}
+
+Every number that the analysis code returns is a property of the spectral
+expansion~\eqref{eq:spectral}, and every error follows from one linear response,
+Eq.~\eqref{eq:sandwich}, fed with the covariance of $\Chat$: Bartlett's for Gaussian $u$, and
+the excursion model derived here for two-state $u$. It predicts the scatter of every estimator
+within 8\% on a fixed window, and within about 20\% with the code's noise-dependent windows. The
+point estimates are sound: at 3~\usec{} every slow-mode estimate is unbiased to within a fifth
+of its scatter. The weak points all trace back to the noise correlation length of $\Chat$,
+which is longer than any fit window, so that thousands of lags hold only a few independent
+pieces of information. Three recommendations follow (Appendix~\ref{sec:limits} lists fourteen
+limitations of the code, each with a remedy). First, do not use the errors that the fits
+report; use $G\Sigma G^{\sf T}$ or a parametric bootstrap, with the excursion term for bimodal
+$u$. Second, take $a_1$, $\tau_R$ and the gap from \code{split\_window}, and for bimodal $u$
+quote the number of round trips with $a_1$. Third, use the two-exponential fit as a smooth
+summary, read $\kappa$ and \code{n\_distinct} before interpreting any further timescale, and
+never choose $n$ by $\chi^2$. With these changes, every number the code returns comes with an
+error bar that can be trusted.
+
+% =====================================================================
+\begin{acknowledgments}
+The analysis code belongs to Ben's \texttt{vac-metad} project. Ben posed the questions that
+this paper answers and reviewed its first version.
+\end{acknowledgments}
+
+\section*{Author declarations}
+
+\subsection*{Conflict of interest}
+The author has no conflicts to disclose.
+
+\subsection*{Author contributions}
+\textbf{Claude} (an AI model made by Anthropic): Formal analysis; Investigation; Software (test
+scripts); Validation; Visualization; Writing -- original draft. AIP Publishing does not accept
+an AI tool as an author, so for a submission the author list and these declarations would have
+to be redone.
+
+\section*{Data availability}
+
+The data that support the findings of this study are available within the article. The
+scripts in \code{scripts/} next to this paper reproduce every number, table and figure, and
+their outputs are in \code{data/} (Appendix~\ref{app:code}).
+
+% =====================================================================
+\appendix
+
+\section{Statistics of the ACF estimate}
+\label{app:acfstats}
+
+This appendix supports Sec.~\ref{sec:noise}. It gives the bias and covariance of the
+estimate~\eqref{eq:estimator}, the noise level that the code uses, the two-state excursion
+model with its derivation, and the noise observed in the replicas.
+
+\subsection{Computation and bias}
+\label{app:bias}
+
+The code computes all lags at once by the Wiener--Khinchin route: the centered series is
+zero-padded to at least $2N-1$ points (so that the correlation is linear, not circular),
+Fourier transformed, squared in modulus, and transformed back. The fast Fourier
+transform\cite{CooleyTukey1965} makes this $O(N\log N)$ instead of $O(NK)$ for $K$ lags.
+The divisor $N-j$
+(\code{bias="unbiased"}) counts the terms at each lag; the alternative $1/N$ shrinks the tail.
+
+Two effects bias $\Chat$ at order $1/N$.\cite{MarriottPope1954,Kendall1954,ZwanzigAilawadi1969}
+Subtracting the sample mean lowers every $\hat\gamma_j$ by $\Var(\bar u)\approx\gamma_0b$ with
+$b=2\tint/T$, and the ratio of two noisy quantities has a bias of second order in their
+fluctuations. For a Gaussian process, with $\rho_j\equiv C(t_j)$,
+\begin{equation}
+\begin{gathered}
+\E\Chat_j-\rho_j\approx-b\,(1-\rho_j)-\frac{2}{N}\bigl(S_j-\rho_jS_0\bigr),\\
+S_m=\sum_{k=-\infty}^{\infty}\rho_k\rho_{k+m}.
+\end{gathered}
+\label{eq:bias}
+\end{equation}
+For a first-order autoregressive process this reduces to the classic
+$\E\hat r_1\approx\phi-(1+3\phi)/N$.\cite{MarriottPope1954} For the toy at $T=3$~\usec{} the
+bias lies between $-0.0002$ (at 10~ps) and $-0.001$ (beyond 2~ns), at most 6\% of the noise
+level $\sigma_C$; we neglect it except where noted.
+
+\paragraph*{Derivation.} Write $\tilde\gamma_j$ for the estimator~\eqref{eq:estimator} with the
+true mean $\mu$ in place of $\bar u$. For $j\ll N$,
+$\hat\gamma_j\approx\tilde\gamma_j-(\bar u-\mu)^2$, so
+$\E\hat\gamma_j\approx\gamma_j-\Var\bar u$ with
+$\Var\bar u=(\gamma_0/N)\sum_{|k|<N}(1-|k|/N)\rho_k\approx\gamma_0b$, $b=2\tint/T$. For the
+ratio $X/Y$ with $X=\hat\gamma_j$, $Y=\hat\gamma_0$, expanding to second order,
+\begin{equation}
+\E\frac{X}{Y}\approx\frac{\E X}{\E Y}-\frac{\Cov(X,Y)}{(\E Y)^2}+\frac{\E X\,\Var Y}{(\E Y)^3}.
+\end{equation}
+The first term is $(\rho_j-b)/(1-b)\approx\rho_j-b(1-\rho_j)$. For a Gaussian process
+$N\Cov(\tilde\gamma_h,\tilde\gamma_l)/\gamma_0^2=\sum_k(\rho_k\rho_{k+l-h}+\rho_{k+l}\rho_{k-h})$,
+so $N\Cov(X,Y)/\gamma_0^2=2S_j$ and $N\Var Y/\gamma_0^2=2S_0$, which gives
+Eq.~\eqref{eq:bias}. For an AR(1) process, $\rho_k=\phi^{|k|}$,
+$S_m=\phi^m[m+(1+\phi^2)/(1-\phi^2)]$ for $m\ge0$, so $S_1-\phi S_0=\phi$ and
+$b(1-\phi)=(1+\phi)/N$; Eq.~\eqref{eq:bias} then gives
+$\E\hat r_1\approx\phi-(1+3\phi)/N$.\cite{MarriottPope1954}
+
+\subsection{Covariance and the code's noise level}
+\label{app:cov}
+
+For a Gaussian process Bartlett's formula\cite{Bartlett1946,BrockwellDavis1991} gives the
+covariance of the estimates at two lags,
+\begin{equation}
+\begin{aligned}
+N\Cov(\Chat_h,\Chat_l)\approx{}&S_{l-h}+S_{l+h}+2\rho_h\rho_lS_0\\
+&-2\rho_hS_l-2\rho_lS_h.
+\end{aligned}
+\label{eq:bartlett}
+\end{equation}
+The variance vanishes at lag 0 ($\Chat_0=1$) and rises with lag. Where $\rho\approx0$ the
+noise becomes stationary, with variance and correlation
+\begin{equation}
+\sigma_C^2=\frac{S_0}{N}=\frac{1+2\sum_{k\ge1}\rho_k^2}{N},\quad
+\corr(\Chat_h,\Chat_l)\approx\frac{S_{l-h}}{S_0}.
+\label{eq:sigmaCexact}
+\end{equation}
+Since $S_0\dt\to2\int_0^\infty C^2dt$ for $\dt\to0$, this is the first part of
+Eq.~\eqref{eq:sigmaC}. The noise is correlated over the noise correlation length
+\begin{equation}
+\ell_C\equiv\dt\,\frac{\sum_mS_m}{S_0}=\frac{2\tint^2}{\int_0^\infty C^2dt},
+\label{eq:ellCdef}
+\end{equation}
+which equals $4t_1$ for a single exponential and 7294~ps for the toy: four times $t_1$, and
+longer than any fit window used here.
+
+\paragraph*{The code's noise level.} The function \code{bartlett\_sigma} evaluates
+Eq.~\eqref{eq:sigmaCexact} on the data,
+\begin{equation}
+\hat\sigma_C^2=\frac{1}{N}\Bigl(1+2\sum_{k=1}^{k_0-1}\Chat_k^2\Bigr),
+\label{eq:sigmahat}
+\end{equation}
+summing up to the first lag $k_0$ with $\Chat_{k_0}\le0$ so that the noisy tail does not add
+to it. The code uses this single number, times an optional \code{noise\_factor} (default 1),
+as the error of every lag, unless the ACF carries its own per-lag errors \code{ct\_err}. It is
+the correct value at large lags, but at short lags the true error is smaller: for the toy it is
+0.0099 at 300~ps, against $\sigma_C=0.0176$ [Fig.~\ref{fig:noise}(a)].
+
+\subsection{Two-state excursion model}
+\label{app:twostate}
+
+Let the rare state have population $q$ and the slow mode relax with $t_1$; a run then contains
+about $\nrt=Tq(1-q)/t_1$ round trips. Treating the excursions as independent with exponentially
+distributed durations (derivation below), we find that $\Chat$ acquires the extra covariance
+\begin{multline}
+\Cov_{\rm exc}[\Chat(t),\Chat(s)]\approx\frac{a_1^2t_1}{qT}\Bigl\{e^{-\max(t,s)/t_1}
+\Bigl(2+\frac{|t-s|}{t_1}\Bigr)\\
+-C(s)\,e^{-t/t_1}\Bigl(2+\frac{t}{t_1}\Bigr)\\
+-C(t)\,e^{-s/t_1}\Bigl(2+\frac{s}{t_1}\Bigr)+2C(t)C(s)\Bigr\}
+\label{eq:twostate}
+\end{multline}
+to leading order in $q$, which adds to Eq.~\eqref{eq:bartlett}. It is of order $1/q$ relative
+to the Gaussian part: for $q=0.03$ the variance at $t=t_1$ is 13 times, and the standard
+deviation 3.7 times, the Bartlett value. The same model adds a bias
+\begin{equation}
+\delta_{\rm exc}\E\Chat(t)\approx-\frac{a_1^2t_1}{qT}\Bigl[e^{-t/t_1}\Bigl(2+\frac{t}{t_1}\Bigr)
+-2C(t)\Bigr],
+\label{eq:twostatebias}
+\end{equation}
+which is $-0.007$ at $t=1$~ns for the parameters used here, eight times the Gaussian bias.
+
+\paragraph*{Population floor.} One consequence of the two-state picture needs no fit to state.
+The fraction of time $\hat q$ that a finite run spends in the rare state fluctuates, and with it
+the variance of the slow part of $u$. The ACF of the run therefore has a realized slow-mode
+weight that differs from $a_1$ by
+\begin{equation}
+\delta a_1\approx a_1(1-a_1)(1-2q)\sqrt{2/\nrt}.
+\label{eq:floor}
+\end{equation}
+No estimator applied to one run can do better than this; only more round trips can. For
+$\nrt=47$ the floor is $\pm0.041$.
+
+\paragraph*{Derivation.} Let $h(t)\in\{0,1\}$ indicate the rare state, so that the slow part of
+$u$ is $\sqrt{a_1}\,s$ with $s=(h-q)/\sqrt{q(1-q)}$. For $q\ll1$ a run of length $T$ consists of
+excursions into the rare state at rate $\nu=q(1-q)/t_1$, with independent, exponentially
+distributed durations $d$ of mean $d_B=t_1/(1-q)\approx t_1$, separated by long dwells in the
+common state. The lag-$t$ product of $h$ is then dominated by the overlap of each excursion with
+itself,
+\begin{equation}
+\frac1T\int h(t')\,h(t'+t)\,dt'\approx X_t\equiv\frac1T\sum_e(d_e-t)_+,
+\end{equation}
+where $(x)_+=\max(x,0)$; overlaps between different excursions are smaller by a factor of order
+$q$. This is a compound Poisson sum, so $\Cov(X_t,X_s)=(\nu/T)\,\E[(d-t)_+(d-s)_+]$. For
+exponential $d$ and $t\le s$,
+$\E[(d-t)_+(d-s)_+]=\E[(d-s)_+^2]+(s-t)\E[(d-s)_+]=d_B^2e^{-s/d_B}(2+(s-t)/d_B)$. With
+$\nu d_B^2=qt_1/(1-q)\approx qt_1$ and $d_B\approx t_1$,
+\begin{equation}
+K(t,s)\equiv\Cov(X_t,X_s)\approx\frac{qt_1}{T}\,e^{-\max(t,s)/t_1}\Bigl(2+\frac{|t-s|}{t_1}\Bigr).
+\end{equation}
+The slow part contributes $\delta\hat\gamma(t)\approx(a_1/q)\,\delta X_t$ to the sample
+autocovariance of $u$ (the mean-subtraction terms are smaller by a factor of order $q$), and
+$\delta\Chat(t)\approx\delta\hat\gamma(t)-C(t)\,\delta\hat\gamma(0)$ since $\gamma(0)=1$.
+Hence
+\begin{multline}
+\Cov_{\rm exc}[\Chat(t),\Chat(s)]\approx\frac{a_1^2}{q^2}\bigl[K(t,s)-C(s)K(t,0)\\
+-C(t)K(0,s)+C(t)C(s)K(0,0)\bigr],
+\end{multline}
+which is Eq.~\eqref{eq:twostate}. The ratio expansion of Appendix~\ref{app:bias} with
+$\Cov(\hat\gamma_t,\hat\gamma_0)=(a_1/q)^2K(t,0)$ and $\Var\hat\gamma_0=(a_1/q)^2K(0,0)$ gives
+the bias~\eqref{eq:twostatebias}.
+
+For the population floor, note that $X_0=\hat q$ is the fraction of time in the rare state, with
+$\Var\hat q\approx2q(1-q)t_1/T$ (the integrated ACF of $h$ is $t_1$). The realized variance of
+$s$ is $\hat v=\hat q(1-\hat q)/[q(1-q)]$, so $\delta\hat v/\hat v=(1-2q)\,\delta\hat q/[q(1-q)]$
+and $\sd(\delta\hat v/\hat v)=(1-2q)\sqrt{2t_1/[q(1-q)T]}=(1-2q)\sqrt{2/\nrt}$. The fast modes
+average out over many more cycles, so the run's ACF has the slow-mode weight
+$a_1\hat v/(a_1\hat v+1-a_1)$, whose fluctuation $a_1(1-a_1)\,\delta\hat v/\hat v$ is
+Eq.~\eqref{eq:floor}.
+
+\subsection{Noise in the replicas}
+\label{sec:res:noise}
+
+Figure~\ref{fig:noise} compares the spread of $\Chat$ over the replicas with
+Eqs.~\eqref{eq:bartlett} and \eqref{eq:twostate}. For the Bartlett draws and the Gaussian
+trajectories the standard deviation follows Bartlett's formula at every lag: at $t=t_1$ it is
+0.0156 (draws) and 0.0153 (trajectories) against 0.0156, and the correlation between lags 1000
+and 1850~ps is 0.90 against 0.904. The large-lag level $\sigma_C=0.0176$ is reached only beyond
+about 3~ns; at 300~ps the spread is 0.0099. The code's estimate $\hat\sigma_C$
+[Eq.~\eqref{eq:sigmahat}] is $0.01766\pm0.00056$ over the Gaussian replicas, an unbiased and
+precise estimate of $\sigma_C$. The noise is strongly correlated across lags: 0.78 between
+300~ps and $t_1$, and still 0.34 between $t_1$ and 6~ns.
+
+For two-state $u$ the noise is much larger: 5.7 times the Gaussian value at 10~ps, 3.7 times at
+$t_1$, and twice at 5~ns. Bartlett plus the excursion term reproduces the spread within 3\% up
+to 2~ns and within 10\% at 5--6~ns. The noise is also correlated over longer lags (0.59 between
+$t_1$ and 6~ns, as the model predicts). The code's $\hat\sigma_C$, which assumes Gaussian
+statistics, does not see any of this: its mean (0.0174) is unchanged.
+
+The replica means of $\Chat$ agree with Eq.~\eqref{eq:bias} for Gaussian $u$:
+$-0.0006\pm0.0005$ at 300~ps and $-0.0008\pm0.0006$ at 1~ns, against $-0.0006$ and $-0.0008$.
+For two-state $u$ they lie 0.009--0.011 below the truth between 0.1 and 1.85~ns ($\pm0.0025$),
+against 0.006--0.0075 from Eqs.~\eqref{eq:bias} and \eqref{eq:twostatebias}.
+
+% =====================================================================
+\section{The slow-tail fit}
+\label{app:tail}
+
+This appendix supports Secs.~\ref{sec:errors} and \ref{sec:tailfit}. It specifies the fit and
+its window, applies the linear response to it, derives the contamination by fast modes, and
+gives the replica results for $t_1$ and $a_1$, including their dependence on the run length.
+
+\subsection{Fit and window}
+\label{app:window}
+
+The function \code{fit\_slow\_exponential} fits Eq.~\eqref{eq:tailmodel} by weighted least
+squares, minimizing $\chi^2(a,k)=\sum_j(\Chat_j-ae^{-kt_j})^2/\hat\sigma_j^2$ with
+$\hat\sigma_j=\hat\sigma_C$ for every lag. The Levenberg--Marquardt
+minimization\cite{Levenberg1944,Marquardt1963,More1978} (SciPy's
+\code{curve\_fit}\cite{Virtanen2020}) starts from a weighted straight-line fit of $\ln\Chat_j$
+against $t_j$ (weights $\Chat_j^2/\hat\sigma_j^2$, the delta-method weights for $\ln\Chat$; lags
+with $\Chat_j\le0$ dropped). The straight-line fit has a closed-form solution, so it gives a
+good start at no cost. The nonlinear fit is then preferred because it avoids the biases of
+$\ln\Chat$ at small $\Chat$: Jensen's inequality, $\E\ln\Chat\approx\ln C-\sigma^2/2C^2$, and
+the dropped points. The straight-line result is available as \code{method="log"}.
+
+The window is chosen from the data:
+\begin{equation}
+\begin{aligned}
+\tmax&=\text{last lag before }\Chat\text{ first drops below }k_\sigma\hat\sigma_C,\\
+\tmin&=f\,\tmax,
+\end{aligned}
+\label{eq:window}
+\end{equation}
+with $k_\sigma=3$ and $f=0.1$. The upper limit stops the fit where the slow mode sinks into the
+noise. On the exact curve it lies at
+\begin{equation}
+\tmax\approx t_1\ln\frac{a_1}{k_\sigma\sigma_C},
+\label{eq:tmax}
+\end{equation}
+4778~ps for the toy at 3~\usec{}, and it grows only logarithmically with $T$. The lower limit is
+meant to exclude the fast modes. Two features of this rule matter below. First, $\tmax$ depends
+on the realized noise, so it is random and correlated with the estimate: a run whose noise keeps
+$\Chat$ high gets a longer window and a longer $\hat t_1$. Second, $\tmin$ is tied to $\tmax$,
+not to the fast modes it is meant to exclude.
+
+\subsection{Linear response and reported errors}
+\label{app:vrep}
+
+For the tail fit, $\theta=(a,k)$ and the model is $f_j=a_1e^{-k_1t_j}$. The response $G$ of
+Eq.~\eqref{eq:sandwich}\cite{SeberWild1989} then has the Jacobian rows
+$J_j=(e^{-k_1t_j},\,-a_1t_je^{-k_1t_j})$, with $W={\rm diag}(\hat\sigma_j^{-2})$, and gives the
+bias and the covariance at once:
+\begin{equation}
+\E\hat\theta-\theta_0\approx G\,(R+\beta),\qquad
+\Cov\hat\theta\approx G\,\Sigma\,G^{\sf T},
+\label{eq:biasresp}
+\end{equation}
+where $R$ is the fast-mode remainder~\eqref{eq:split} on the window, $\beta$ the bias of
+$\Chat$ [Eq.~\eqref{eq:bias}], and $\Sigma$ the covariance of $\Chat$ on the window
+[Eq.~\eqref{eq:bartlett}, plus Eq.~\eqref{eq:twostate} for two-state $u$]. The second
+expression is the sandwich covariance;\cite{Huber1967,White1980,NeweyWest1987} it does not
+assume that the weights are right. Errors in $\hat t_1$ follow from $\delta t_1=-t_1^2\,\delta k$.
+
+The function \code{curve\_fit} returns (with \code{absolute\_sigma=True}) the covariance
+$V_{\rm rep}=(J^{\sf T}WJ)^{-1}$ of Eq.~\eqref{eq:sandwich}, which equals the sandwich only if
+$\Sigma=W^{-1}$, that is, only if the lags are independent with variance $\hat\sigma_C^2$. They
+are not [Eq.~\eqref{eq:sigmaC}]. The reported $V_{\rm rep}$ adds up information from every lag
+in the window, so it shrinks in proportion to $\dt$, while the sandwich does not change once
+$\dt\ll\ell_C$: the reported variance is too small by roughly the number of lags in a noise
+correlation length. At $T=3$~\usec{} and $\dt=1$~ps the sandwich gives $\sd(\hat t_1)=164$~ps
+and $\sd(\hat a_1)=0.028$, where the fit reports 4.5~ps and 0.0015 (37 and 19 times smaller).
+On a 10~ps grid the reported errors grow by $\sqrt{10}$ and the true ones stay the same.
+
+\begin{table}
+% Alt text: Ratios of true scatter to reported error for the tail and local fits, on 1 and
+% 10 ps grids, for three noise models, with the predicted ratios; the ratios range from 3.6
+% to 106.
+\caption{The reported errors of the fits are too small by factors that depend on the grid and
+the noise model. True scatter divided by the error that the fit reports, for the tail and
+local fits on grids of 1 and 10~ps (500 replicas, 3~\usec{}). The prediction is the sandwich sd
+over the reported sd at the exact model, with the Gaussian or the two-state covariance.}
+\label{tab:ratio}
+\begin{ruledtabular}
+\begin{tabular}{lrrrrr}
+ & \multicolumn{3}{c}{Replicas} & \multicolumn{2}{c}{Predicted}\\
+ & Bartl. & Gauss. & 2-state & Gauss. & 2-state\\
+\hline
+$\hat t_1$, tail, 1~ps & 43 & 39 & 106 & 37 & 97\\
+$\hat a_1$, tail, 1~ps & 22 & 22 & 51 & 19 & 48\\
+$\hat t_1$, tail, 10~ps & 14 & 12 & 34 & 12 & \\
+$\hat a_1$, tail, 10~ps & 7.0 & 7.0 & 16 & 6.0 & \\
+$\hat a_1$, local, 1~ps & 3.6 & 3.8 & 18 & 3.7 & 18\\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+Table~\ref{tab:ratio} divides the true scatter by the error that the fit reports. For Gaussian
+$u$ the reported errors are 39--43 times too small for $\hat t_1$ and 22 times for $\hat a_1$;
+for two-state $u$, 106 and 51 times. On a 10~ps grid the ratios drop to 12--14 and 7, because
+the reported errors grow by $\sqrt{10}$ while the true ones stay the same. The sandwich predicts
+all these ratios within about 20\%.
+
+\subsection{Contamination by fast modes and the choice of \texorpdfstring{$\tmin$}{t\_min}}
+\label{app:contam}
+
+If the window starts too early, the fast modes bend the tail upward and the fit absorbs them by
+shortening $t_1$ and raising $a_1$. For $\tmax\to\infty$ and fast modes with $t_i\ll t_1/2$,
+Eq.~\eqref{eq:biasresp} gives in closed form (derivation below)
+\begin{equation}
+\begin{gathered}
+\frac{\delta t_1}{t_1}\approx-\frac{4\mathcal{E}}{t_1},\qquad
+\frac{\delta a_1}{a_1}\approx4\Bigl(1+\frac{\tmin}{t_1}\Bigr)\frac{\mathcal{E}}{t_1},\\
+\mathcal{E}=\sum_{i\ge2}\frac{a_i}{a_1}\,t_i'\,e^{-\tmin/t_i'},
+\end{gathered}
+\label{eq:contam}
+\end{equation}
+with $1/t_i'=1/t_i-1/t_1$. The quantity $\mathcal{E}$ is the area under the relative remainder
+$R/(a_1e^{-t/t_1})$ beyond $\tmin$. Holding $|\delta t_1|/t_1$ below $\delta$ requires
+\begin{equation}
+\tmin\gtrsim t_2'\ln\frac{4a_2t_2'}{a_1t_1\delta},
+\label{eq:tminrule}
+\end{equation}
+which for the toy ($t_2'=62.0$~ps) is 40~ps for $\delta=1\%$ and 180~ps for $\delta=0.1\%$. The
+rule $\tmin=0.1\,\tmax$ has no such basis. For the toy it gives 478~ps, far more than needed,
+and the price is variance (see below). For a coordinate whose second mode is slower the same
+rule can leave a bias.
+
+\paragraph*{Derivation.} Write $C(t)=a_1e^{-k_1t}[1+\varepsilon(t)]$ with
+$\varepsilon(t)=R/(a_1e^{-k_1t})=\sum_{i\ge2}(a_i/a_1)e^{-t/t_i'}$. The fitted model
+$a_1(1+\alpha)e^{-(k_1+\kappa)t}\approx a_1e^{-k_1t}(1+\alpha-\kappa t)$ leaves the residual
+$a_1e^{-k_1t}(\varepsilon-\alpha+\kappa t)$, so least squares with constant weights in $C$ is a
+straight-line regression of $\varepsilon$ on $t$ with weight $e^{-2k_1t}$. On
+$[\tmin,\infty)$ put $x=t-\tmin$; the weight $e^{-2k_1x}$ has mean $\langle x\rangle=t_1/2$ and
+variance $t_1^2/4$. Since $\varepsilon$ decays on $t_i'\ll t_1/2$,
+$\langle\varepsilon\rangle\approx(2/t_1)\int_{\tmin}^\infty\varepsilon\,dt=2\mathcal E/t_1$ and
+$\langle x\varepsilon\rangle\approx0$. The regression slope is
+$-\langle x\rangle\langle\varepsilon\rangle/\Var x=-4\mathcal E/t_1^2=-\kappa$, so
+$\delta t_1=-t_1^2\kappa=-4\mathcal E$. The intercept at $x=0$ is
+$\langle\varepsilon\rangle+\kappa\langle x\rangle=4\mathcal E/t_1=\alpha-\kappa\tmin$, so
+$\alpha=4(1+\tmin/t_1)\mathcal E/t_1$. This is Eq.~\eqref{eq:contam}; Eq.~\eqref{eq:tminrule}
+keeps only $i=2$. The neglected terms are of relative order $t_i'/t_1$ and
+$e^{-2(\tmax-\tmin)/t_1}\approx1\%$. (Here $\kappa$ is the shift of the rate, not the condition
+number of Sec.~\ref{sec:multi}.)
+
+\paragraph*{Noise-free test.} The open circles in Fig.~\ref{fig:tmin} are noise-free fits with
+$\tmax=4778$~ps and varying $\tmin$. Linear response and the closed form~\eqref{eq:contam}
+reproduce them: at $\tmin=100$~ps the shift of $\hat t_1$ is $-7.64$~ps (fit), $-7.66$~ps
+(linear response) and $-7.40$~ps (closed form). The bias falls by a factor $e$ for every 62~ps
+($t_2'$) and is $-0.017$~ps at the default $\tmin=478$~ps. A slower second mode changes this.
+Moving $t_2$ from 60 to 400~ps (all else unchanged) and fitting the noise-free curve on the same
+window gives $\hat t_1=1795$~ps ($-3.0\%$) and $\hat a_1=0.730$ ($+0.030$), as large as the
+statistical error at 3~\usec{}; for $t_2=250$~ps it gives $-1.2\%$ and $+0.011$. The default
+$\tmin$ does not adapt to $t_2$.
+
+\begin{figure}
+\includegraphics[width=\columnwidth]{figures/fig3_tmin.pdf}
+% Alt text: Two log-scale panels against the window start t_min, for t1 and a1. The bias
+% from the fast modes falls steeply with t_min, while the scatter rises slowly; the default
+% t_min sits far to the right of the crossing.
+\caption{Moving $\tmin$ below the default trades a negligible bias for a large gain in
+precision. Bias and scatter of the tail fit against the lower window limit $\tmin$, for
+$\hat t_1$ (a) and $\hat a_1$ (b). Bias (absolute value): noise-free fits with $\tmax=4778$~ps
+(circles), linear response, Eq.~\eqref{eq:biasresp} with the fast-mode remainder (solid), and
+the closed form~\eqref{eq:contam} (dotted). Standard deviation: Gaussian trajectories, each
+fitted up to its own $\tmax$ (squares), and the sandwich at $\tmax=4778$~ps (dashed). Vertical
+line: the default $\tmin=0.1\,\tmax$.}
+\label{fig:tmin}
+\end{figure}
+
+\paragraph*{Bias against scatter.} Figure~\ref{fig:tmin} shows the trade-off. The contamination
+bias falls by a factor $e$ for every 62~ps of $\tmin$, while the scatter grows slowly as the
+window loses its high-signal start: $\sd(\hat t_1)$ from 136~ps at $\tmin=50$~ps to 164~ps at
+478~ps and 206~ps at 1000~ps, and $\sd(\hat a_1)$ from 0.015 to 0.028 and 0.052. At the default
+$\tmin$ the bias of $\hat t_1$ is $10^4$ times smaller than its scatter. Moving $\tmin$ to
+180~ps, where Eq.~\eqref{eq:tminrule} puts the bias at 0.1\% of $t_1$, reduces $\sd(\hat a_1)$
+by a third (to 0.018) and $\sd(\hat t_1)$ by 12\% (to 144~ps).
+
+\subsection{Bias and scatter over the replicas}
+\label{sec:res:t1a1}
+
+Every estimator is listed in the complete table of Appendix~\ref{app:all}, which adds the
+Bartlett draws and the fixed-window refits to Table~\ref{tab:main}.
+
+\paragraph*{Bias.} For Gaussian $u$ the medians of $\hat t_1$ and $\hat a_1$ are within 0.6\%
+of the truth (1861~ps and 0.697). The mean of $\hat t_1$ is 1.9\% long (1885~ps), from the
+curvature of $\hat t_1=1/\hat k$ and from the correlation between $\hat t_1$ and the random
+$\tmax$ (0.83); refitted on the fixed window $[478,4778]$~ps the mean is 1859~ps ($+0.5\%$). The
+bias falls roughly as $1/T$, from $+3.6\%$ at 1~\usec{} to $+0.1\%$ at 100~\usec{}. For
+two-state $u$ the bias of $\Chat$ (Appendix~\ref{sec:res:noise}) shifts the local $\hat a_1$ by
+$-0.008\pm0.002$, a fifth of its scatter.
+
+\paragraph*{Scatter.} The sandwich is a fixed-window prediction, and on a fixed window it
+matches the replicas to within about 6\%. For the tail fit on $[478,4778]$~ps it gives 164~ps
+for $\hat t_1$ and 0.028 for $\hat a_1$; the replicas refitted on that window give 154 and
+167~ps and 0.027 and 0.026 (Gaussian trajectories and Bartlett draws). With the two-state
+covariance it gives 437~ps and 0.070, against 424~ps and 0.070. For the local fit the
+predictions are 0.0093 for $\hat a_1$ and 94~ps for $\hat t_1$, against 0.0094 and 95~ps
+(Gaussian) and 0.0090 and 89~ps (draws), and 0.045 and 327~ps against 0.045 and 322~ps for
+two-state $u$. The window that the code sets from the noise adds to the tail-fit scatter: with
+the random $\tmax$ it is 181 and 199~ps and 0.032 for Gaussian $u$, and 498~ps and 0.073 for
+two-state $u$, 4--21\% above the prediction. Differences of 10\% between replica sets are
+sampling noise: the 300 Bartlett draws at 3~\usec{} of the run-length scan
+(Appendix~\ref{sec:res:T}) give 170~ps and 0.030.
+
+\paragraph*{Tail fit against local fit.} For Gaussian $u$ the local fit gives $a_1$ 3.4 times
+more precisely than the tail fit (0.0094 against 0.032), and the two estimates are only weakly
+correlated [0.38; Fig.~\ref{fig:split}(a)]. For two-state $u$ the advantage shrinks to a factor
+of 1.6 (0.045 against 0.073) and the two estimates are more strongly correlated (0.65), because
+both inherit the realized population of the run. The floor of Eq.~\eqref{eq:floor} is 0.041,
+and the local $\hat a_1$ correlates with the realized number of round trips (0.67). The local
+fit also measures $t_1$ itself more precisely than the tail fit, 95 against 181~ps (Gaussian)
+and 322 against 498~ps (two-state), although the code uses it only to build $\hat R$.
+
+\begin{figure*}
+\includegraphics[width=\textwidth]{figures/fig5_split.pdf}
+% Alt text: Left, a scatter plot of the slow-mode weight from the local fit against that from
+% the tail fit, one point per replica; the local values spread much less. Right, histograms of
+% the fast timescale for the two splits; the default split has a long tail.
+\caption{The local fit pins down $a_1$ and gives a well-behaved $\hat\tau_R$; the default split
+does not. (a)~Slow-mode weight from the local fit on $[300,1200]$~ps against that from the tail
+fit, one point per replica of the Gaussian (circles) and two-state (squares) trajectories.
+Dashed lines: truth; gray line: equality. (b)~Distribution of $\hat\tau_R$ with the default
+split (dashed) and with \code{split\_window} (solid); values above 200~ps are collected in the
+last bin. Vertical line: $\tau_R=29.33$~ps.}
+\label{fig:split}
+\end{figure*}
+
+\paragraph*{Two-state $t_1$.} For two-state $u$ the tail fit determines $t_1$ to 27\%. A count
+of the 47 dwell times in the rare state would give about $1/\sqrt{\nrt}=15\%$, if the states can
+be told apart in $u$.
+
+\subsection{Run length}
+\label{sec:res:T}
+
+\begin{figure}
+\includegraphics[width=\columnwidth]{figures/fig7_runlength.pdf}
+% Alt text: Log-log plot of the relative standard deviation of five estimators against run
+% length from 1 to 100 microseconds, with the predicted lines and the reported error of t1,
+% which falls faster than the true error.
+\caption{Fixed-window estimators improve as $T^{-1/2}$, tail-fit estimators more slowly, and
+the reported error falls ever further behind the true one. Relative standard deviation of the
+main estimators against run length $T$: 300 Bartlett draws per $T$ (symbols) and the sandwich at
+the exact-curve window (lines). Open circles and dashed line: the error that \code{curve\_fit}
+reports for $\hat t_1$. Dotted: $T^{-1/2}$.}
+\label{fig:T}
+\end{figure}
+
+Figure~\ref{fig:T} shows how the scatter falls with run length. All five estimators follow the
+sandwich from 1 to 100~\usec{}: the replica scatter exceeds the prediction by at most 12\% from
+3~\usec{} on, and by 16--19\% for the tail-fit estimates at 1~\usec{}, where the fit is most
+nonlinear. Their scaling differs. The local $\hat a_1$ and the \code{split\_window}
+$\hat\tau_R$ improve as $T^{-1/2}$ (fitted exponents $-0.48$ and $-0.50$) because their windows
+are fixed. The tail-fit estimates improve more slowly: $\hat t_1$ as $T^{-0.40}$ and $\hat a_1$
+as $T^{-0.27}$. Under the rule $\tmin=0.1\,\tmax$ the window moves outward as $T$ grows
+($\tmax$ from 3.9 to 8.2~ns, $\tmin$ from 390 to 820~ps), away from the lags where the slow mode
+is measured best. At 100~\usec{} the local $\hat a_1$ is therefore 6.7 times more precise than
+the tail $\hat a_1$. The error that \code{curve\_fit} reports scales as $T^{-1/2}$, so it falls
+further behind the true error as $T$ grows: 33 times too small at 1~\usec{} and 52 times at
+100~\usec{}.
+
+% =====================================================================
+\section{Integrated and one-frame times}
+\label{app:tauint}
+
+This appendix supports Sec.~\ref{sec:tauint}: the Sokal window and its bias, the variance of
+windowed integrals, the one-frame time and its dependence on the frame spacing, and the replica
+results.
+
+\subsection{Sokal window}
+\label{app:sokal}
+
+The first of the two estimates of $\tint$ is the self-consistent window of Madras and
+Sokal,\cite{MadrasSokal1988,Sokal1997}
+\begin{equation}
+\hat\tau_S=\int_0^W\!\Chat\,dt,\qquad W=\min\{t_M:\,t_M\ge c\,\hat\tau(t_M)\},
+\label{eq:sokal}
+\end{equation}
+where $\hat\tau(t)$ is the running trapezoid integral and $c=5$. The window stops the integral
+before the noisy tail, whose integral has a variance that grows with the window, and the
+self-consistent rule scales the window with the answer. It is the standard estimator for Monte
+Carlo time series.\cite{Sokal1997,Wolff2004} Its cost is a truncation bias
+$-\int_W^\infty C\,dt\approx-a_1t_1e^{-W/t_1}$; with $W\approx c\,\tint=cPt_1$,
+\begin{equation}
+\frac{\delta\hat\tau_S}{\tint}\approx-\frac{a_1}{P}\,e^{-cP}.
+\label{eq:sokalbias}
+\end{equation}
+The choice $c=5$ suits a single exponential ($P=1$, bias $-0.7\%$). For the toy ($P=0.705$)
+the estimate is $-2.9\%$, and the exact noise-free bias is $-3.3\%$, because the truncated
+$\hat\tau$ in the window condition makes $W$ shorter than $c\,\tint$. The variance of
+$\hat\tau_S$ is often quoted as $\Var\hat\tau_S\approx(4W/T)\,\tint^2$;\cite{MadrasSokal1988}
+that formula assumes $W\gg\ell_C$, and here ($W=6.3$~ns $<\ell_C$) it gives 116~ps where
+Eq.~\eqref{eq:sandwich} gives 83~ps (Appendix~\ref{app:windowvar}).
+
+\subsection{Variance of windowed integrals}
+\label{app:windowvar}
+
+Any estimator linear in $\Chat$, $\hat\theta=g^{\sf T}\Chat$, has
+$\Var\hat\theta=g^{\sf T}\Sigma g$. For the Sokal integral at a fixed window, $g$ holds the
+trapezoid weights on $[0,W]$: 83~ps for the toy at 3~\usec{} and $W=6305$~ps. For the
+tail-corrected integral~\eqref{eq:tailcorr}, $g$ holds the trapezoid weights on $[0,\tmax]$ plus
+the response of $\hat a\hat te^{-\tmax/\hat t}$ through $G$, with
+$\partial/\partial a=t_1e^{-\tmax/t_1}$ and
+$\partial/\partial k=-(a_1/k_1)e^{-k_1\tmax}(1/k_1+\tmax)$: 92~ps. The Madras--Sokal formula
+follows from keeping the large-lag term of Eq.~\eqref{eq:bartlett}: with
+$\hat\tau_S=(\dt/2)\sum_{|k|\le M}\Chat_k$,
+\begin{equation}
+\Var\hat\tau_S\approx\frac{\dt^2}{4N}\sum_{|k|,|l|\le M}(S_{l-k}+S_{l+k})
+\approx\frac{2(2M+1)}{N}\,\tint^2,
+\end{equation}
+where the last step uses $\sum_lS_{l-k}\approx\sum_mS_m=(2\tint/\dt)^2$ for every $k$ in the
+window. That holds only if the window is much longer than $\ell_C$; for $W<\ell_C$ the sum over
+$l$ cuts off part of $S$, and the formula overestimates the error (an sd of 116 against 83~ps
+here).
+
+\subsection{One-frame time and the frame spacing}
+\label{app:dt}
+
+The code reports
+\begin{equation}
+\hat\tau_0=-\frac{\dt}{\ln\Chat(\dt)},\qquad
+\sd(\hat\tau_0)=\frac{\dt\,\sd(\Chat_1)}{\Chat_1\ln^2\Chat_1},
+\label{eq:tau0}
+\end{equation}
+the chord of $\ln C$ over one frame. It approaches $\tau_0=-1/C'(0)$ only if $\dt$ is short
+compared with the fastest mode; otherwise it lies between $\tau_0$ and $\tint$. For the toy it
+is 21.64~ps at $\dt=1$~ps and 61.4~ps at $\dt=10$~ps, against $\tau_0=17.89$~ps
+(Table~\ref{tab:dt}). The one-frame time is therefore a property of the pair $(u,\dt)$.
+
+\paragraph*{Sampling.} Lags are $t_j=j\dt$, and all integrals are evaluated with the trapezoid
+rule, which for one exponential gives
+\begin{equation}
+\dt\sum_{j\ge0}{}' e^{-j\dt/\tau}=\frac{\dt}{2}\coth\frac{\dt}{2\tau}
+=\tau+\frac{\dt^2}{12\tau}+\dots
+\label{eq:trap}
+\end{equation}
+(the prime gives the $j=0$ term half weight). A mode much faster than $\dt$ therefore
+contributes $\dt/2$ instead of its $\tau$. This is the floor on any integrated timescale that
+the resolution flag of Appendix~\ref{app:flag} guards against.
+
+\paragraph*{Frame spacing.} Table~\ref{tab:dt} repeats the analysis on the exact toy sampled at
+coarser $\dt$. The tail-corrected $\hat\tau_{\rm int}$ changes by less than 0.1\% up to
+$\dt=20$~ps. The one-frame time grows from 18.2~ps at $\dt=0.1$~ps to 61~ps at 10~ps and 264~ps
+at 100~ps. The fast timescale $\hat\tau_R$ grows because the trapezoid rule integrates each fast
+mode to $(\dt/2)\coth(\dt/2t_i)$ instead of $t_i$ [Eq.~\eqref{eq:trap}]: it is 2.7\% high at
+$\dt=10$~ps and 10\% high at 20~ps, where the flag still reports a resolved $\tau_R$
+[$\hat r(\dt)=0.39>1/e$]. The flag switches off at 50~ps, where the bias is 37\%.
+
+\begin{table}
+% Alt text: Noise-free results at frame spacings from 0.1 to 100 ps: the one-frame time,
+% the integrated time, the fast timescale, the first lag of the remainder, the resolution flag
+% and the gap.
+\caption{The one-frame time and the fast timescale depend on the frame spacing; the
+integrated time does not. Noise-free toy; $\hat r(\dt)=\hat R(\dt)/(1-\hat a)$, and the flag is
+\code{tau\_R\_resolved}. Exact values: $\tint=1303.8$~ps, $\tau_R=29.33$~ps, $g=63.07$. Times
+in ps.}
+\label{tab:dt}
+\begin{ruledtabular}
+\begin{tabular}{rrrrrcr}
+$\dt$ & $\hat\tau_0$ & $\hat\tau_{\rm int}$ & $\hat\tau_R$ & $\hat r(\dt)$ & flag & $\hat g$\\
+\hline
+0.1 & 18.25 & 1303.80 & 28.96 & 0.98 & 1 & 63.87\\
+0.5 & 19.71 & 1303.80 & 28.97 & 0.92 & 1 & 63.87\\
+1 & 21.64 & 1303.80 & 28.98 & 0.85 & 1 & 63.84\\
+2 & 25.78 & 1303.82 & 29.02 & 0.75 & 1 & 63.75\\
+5 & 39.40 & 1303.91 & 29.31 & 0.61 & 1 & 63.12\\
+10 & 61.36 & 1304.16 & 30.12 & 0.51 & 1 & 61.41\\
+20 & 95.17 & 1304.80 & 32.21 & 0.39 & 1 & 57.44\\
+50 & 165.62 & 1307.28 & 40.22 & 0.19 & 0 & 45.99\\
+100 & 263.49 & 1312.86 & 57.99 & 0.07 & 0 & 31.90\\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\subsection{Replica results}
+\label{sec:res:tauint}
+
+The tail-corrected $\hat\tau_{\rm int}$ is within 1\% of the truth on average ($1315\pm92$~ps
+for Gaussian $u$; sandwich 92~ps) and has the scatter predicted for two-state $u$ (306 against
+303~ps). The Sokal $\hat\tau_S$ is 3.1\% low ($1263\pm88$~ps), as Eq.~\eqref{eq:sokalbias}
+predicts, with 4\% less scatter; the sandwich gives 83~ps, the Madras--Sokal formula 116~ps.
+Their root-mean-square errors are similar (93 and 97~ps). The purity $\hat P=0.700\pm0.025$
+tracks the tail $\hat a_1$, from which it inherits most of its noise. The one-frame time is
+$21.61\pm0.56$~ps for Gaussian $u$ (sandwich 0.55~ps) and $21.4\pm3.1$~ps for two-state $u$
+(model 3.2~ps): the first lag of $\Chat$ is 5.5 times noisier for two-state $u$.
+
+% =====================================================================
+\section{Fast timescale, gap and identity check}
+\label{app:split}
+
+This appendix supports Sec.~\ref{sec:split}: the error of $\hat\tau_R$ for both splits, the
+identity check, the resolution flag, and the replica results.
+
+\subsection{Error of \texorpdfstring{$\hat\tau_R$}{tau\_R}}
+\label{app:leak}
+
+The function \code{slow\_mode\_analysis} evaluates Eqs.~\eqref{eq:split} and
+\eqref{eq:identity} on the data:
+\begin{equation}
+\begin{gathered}
+\hat R(t)=\Chat(t)-\hat a\,e^{-t/\hat t},\\
+\hat\tau_R=\frac{1}{1-\hat a}\int_0^{W_R}\!\hat R\,dt,\qquad
+\hat g=\frac{\hat t_1}{\hat\tau_R}.
+\end{gathered}
+\label{eq:tauRhat}
+\end{equation}
+The questions are which $(\hat a,\hat t)$ to subtract and where to stop the integral. The code
+offers two answers.
+
+\paragraph*{Default.} The pair $(\hat a,\hat t)$ comes from the tail fit, and $W_R$ is a Sokal
+window on $\hat r=\hat R/(1-\hat a)$ with $c_R=8$. The difficulty is leverage. An error
+$\delta a$ in the subtracted amplitude adds $-\delta a\,e^{-t/t_1}$ to $\hat R$ at every lag,
+and to first order (derivation below)
+\begin{equation}
+\begin{gathered}
+\delta\hat\tau_R\approx\frac{1}{1-a_1}\Bigl[\int_0^{W}\!\delta\Chat\,dt-(I_W-\tau_R)\,\delta a\Bigr],\\
+I_W=\int_0^We^{-t/t_1}dt,
+\end{gathered}
+\label{eq:leak}
+\end{equation}
+plus a smaller term in $\delta t_1$. The lever $(I_W-\tau_R)/(1-a_1)\approx(W-\tau_R)/(1-a_1)$
+is 630~ps for the noise-free window $W=232$~ps, so the tail-fit error $\delta a=0.028$ alone
+moves $\hat\tau_R$ by about 18~ps, 60\% of $\tau_R$. Worse, $W_R$ is itself random and grows
+when $\hat a$ is too small: $\hat R$ then has a positive slow tail, its running integral keeps
+rising, and the self-consistent window moves out, which lengthens the lever. This feedback
+makes the default $\hat\tau_R$ heavy-tailed (Appendix~\ref{sec:res:tauR}).
+
+\paragraph*{\code{split\_window}$\,=(\tlo,\thi)$.} The slow mode is refitted on a short window
+$[\tlo,\thi]=[300,1200]$~ps just past the fast modes, $\hat R$ uses this local fit
+$(\hat a_{\rm loc},\hat t_{\rm loc})$, and the integral stops at $W_R=\tlo$. Three things
+improve. (i)~The local amplitude is far less noisy than the tail amplitude (sandwich 0.0093
+against 0.028 at 3~\usec{}): the window lies where the slow-mode signal is large and the noise
+of $\Chat$ is small (Fig.~\ref{fig:noise}), and the extrapolation to $t=0$ is short. (ii)~The two
+terms of Eq.~\eqref{eq:leak} largely cancel. Because the noise of $\Chat$ varies slowly with
+lag, the integrated noise $\int_0^{\tlo}\delta\Chat\,dt$ and the local-fit error $\delta a$ are
+strongly correlated (0.82 for the toy), and they enter with opposite signs: the sandwich gives
+$\sd(\hat\tau_R)=2.8$~ps, against 7.6~ps from the $\delta a$ term alone. (iii)~The window $W_R$
+is fixed, so there is no feedback. The price is a small bias from what is left of the fast
+modes in $[\tlo,\thi]$ and from stopping the integral at $\tlo$; for the toy it is $-0.36$~ps
+(Appendix~\ref{sec:res:tauR}). In this mode $\hat t_1$ and $\hat g$ still use the tail fit.
+
+\paragraph*{Derivation.} Let $\hat N=\int_0^W(\Chat-\hat ae^{-\hat kt})\,dt$, so that
+$\hat\tau_R=\hat N/(1-\hat a)$. To first order,
+$\delta N=\int_0^W\delta\Chat\,dt-I_W\,\delta a+a_1I'_W\,\delta k$ with
+$I'_W=\int_0^Wte^{-k_1t}dt\approx W^2/2$, and
+$\delta\hat\tau_R=[\delta N+\tau_R\,\delta a]/(1-a_1)$, which is Eq.~\eqref{eq:leak} plus the
+$\delta k$ term. For \code{split\_window}, $\delta a$ and $\delta k$ are linear in $\Chat$ on
+$[\tlo,\thi]$ through $G$ [Eq.~\eqref{eq:sandwich}], so $\delta\hat\tau_R=g^{\sf T}\delta\Chat$
+for a fixed vector $g$ and $\Var\hat\tau_R=g^{\sf T}\Sigma g$. For the toy at 3~\usec{} the three
+terms alone have standard deviations of 8.0~ps (integral), 7.6~ps ($\delta a$) and 2.6~ps
+($\delta k$); the integral and the $\delta a$ term are correlated by 0.82, and the total is
+2.8~ps.
+
+\subsection{Identity check}
+\label{app:eid}
+
+The code also reports the defect of the identity~\eqref{eq:identity},
+\begin{equation}
+\varepsilon_{\rm id}=\hat a\,\hat t_1+(1-\hat a)\,\hat\tau_R-\hat\tau_{\rm int}.
+\label{eq:eid}
+\end{equation}
+With the default split the subtracted mode is the same tail fit that enters
+$\hat\tau_{\rm int}$ [Eq.~\eqref{eq:tailcorr}], and the defect reduces exactly (up to the
+trapezoid error of a slow exponential, $\approx3\times10^{-5}$~ps) to
+\begin{equation}
+\varepsilon_{\rm id}=-\int_{W_R}^{\tmax}\hat R\,dt,
+\label{eq:eiddefault}
+\end{equation}
+the integral of the remainder beyond the $R$ window: a genuine check that $\hat R$ has died out
+by $W_R$. With \code{split\_window} the two amplitudes differ and (derivation below)
+\begin{equation}
+\varepsilon_{\rm id}\approx(\hat a_{\rm loc}-\hat a_{\rm tail})\,(\hat t_1-\tlo),
+\label{eq:eidsplit}
+\end{equation}
+which measures the disagreement of the two fits, not any property of $\hat R$.
+
+\paragraph*{Derivation.} \emph{Default split.} With $\hat a,\hat t$ from the tail fit,
+$\hat a\hat t=\int_0^{\tmax}\hat ae^{-t/\hat t}dt+\hat a\hat te^{-\tmax/\hat t}$, so
+$\hat a\hat t-\hat\tau_{\rm int}=-\int_0^{\tmax}\hat R\,dt$, while
+$(1-\hat a)\hat\tau_R=\int_0^{W_R}\hat R\,dt$. The sum is Eq.~\eqref{eq:eiddefault}. With the
+trapezoid rule on one grid the split at $W_R$ is exact; the only remainder is the trapezoid
+error of $\hat ae^{-t/\hat t}$, $\approx\hat a\dt^2/(12\hat t)\approx3\times10^{-5}$~ps.
+
+\emph{\code{split\_window}.} With $(\hat a_l,\hat t_l)$ the local fit and $(\hat a,\hat t)$ the
+tail fit, and writing $\Chat=\hat ae^{-t/\hat t}+\eta$ on $[\tlo,\tmax]$,
+\begin{equation}
+\varepsilon_{\rm id}=\hat a_l\hat t-\hat a_l\hat t_l\bigl(1-e^{-\tlo/\hat t_l}\bigr)
+-\hat a\hat te^{-\tlo/\hat t}-\int_{\tlo}^{\tmax}\!\eta\,dt.
+\end{equation}
+For $\hat t_l=\hat t$ the first three terms reduce to
+$(\hat a_l-\hat a)\,\hat te^{-\tlo/\hat t}\approx(\hat a_l-\hat a)(\hat t-\tlo)$,
+Eq.~\eqref{eq:eidsplit}; the other terms are of the order of a picosecond here.
+
+\subsection{Resolution flag}
+\label{app:flag}
+
+If the fast modes decay within one frame, Eq.~\eqref{eq:trap} replaces their $t_i$ by $\dt/2$
+and $\hat\tau_R$ measures the frame spacing rather than the dynamics. The code flags
+$\hat\tau_R$ as resolved (\code{tau\_R\_resolved}) when $\hat r(\dt)>1/e$, with
+$\hat r=\hat R/(1-\hat a)$. Table~\ref{tab:dt} shows that this threshold still passes a
+$\hat\tau_R$ that is 10\% high at $\dt=20$~ps (Appendix~\ref{app:dt}).
+
+\subsection{Replica results}
+\label{sec:res:tauR}
+
+\paragraph*{Noise-free budget.} The \code{split\_window} value $\hat\tau_R=28.98$~ps is 0.36~ps
+below $\tau_R$. Of this, $-0.13$~ps comes from stopping the integral at $\tlo=300$~ps, before
+the 60~ps mode has quite died out; $-0.29$~ps comes from the local intercept, which the same mode
+still raises by $3.5\times10^{-4}$ (lever 825~ps); and $+0.07$~ps from the shift of the local
+$t_1$ and the trapezoid rule. The default split stops at $W_R=232$~ps and gives 28.93~ps, and
+its identity defect $-0.13$~ps is exactly $-\int_{232}^\infty R\,dt$
+[Eq.~\eqref{eq:eiddefault}]. With \code{split\_window} the defect is 0.53~ps, which
+Eq.~\eqref{eq:eidsplit} reproduces from the 0.00035 difference between the local and tail
+amplitudes.
+
+\paragraph*{Replicas.} With \code{split\_window}, $\hat\tau_R=28.88\pm2.91$~ps for Gaussian $u$
+(sandwich 2.82~ps; noise-free 28.98~ps) and $28.4\pm6.1$~ps for two-state $u$ (model 6.2~ps).
+The default split behaves differently [Fig.~\ref{fig:split}(b)]: median 29.6~ps, but mean
+39.6~ps and sd 29.9~ps, with a 16--84\% range of 19.6--58.4~ps and a tail beyond 100~ps. Its
+window $W_R$ is $317\pm239$~ps against 232~ps noise-free. The sandwich at a fixed $W_R$
+(14.4~ps) misses the feedback described in Appendix~\ref{app:leak} and underestimates the spread
+by a factor of two. The gap inherits these errors: $\hat g=65.7\pm7.3$ with
+\code{split\_window} and $62.5\pm25.7$ by default (truth 63.07). The 4\% upward bias of the
+former comes from the mean bias of $\hat t_1$ ($+1.9\%$) and the slightly low $\hat\tau_R$
+($-1.5\%$).
+
+The identity defect behaves as Eqs.~\eqref{eq:eiddefault} and \eqref{eq:eidsplit} predict.
+With the default split, $\varepsilon_{\rm id}=-0.4\pm6.3$~ps: it is the integral of $\hat R$
+beyond $W_R$, zero on average and small. With \code{split\_window},
+$\varepsilon_{\rm id}=13\pm50$~ps; the spread of $\hat a_{\rm loc}-\hat a_{\rm tail}$ (0.030)
+times $\hat t_1-\tlo$ (1585~ps) predicts 47~ps.
+
+% =====================================================================
+\section{Multi-exponential fits}
+\label{app:multifit}
+
+This appendix supports Sec.~\ref{sec:multi}: the parametrization and the diagnostics, the
+$\chi^2$ under correlated noise, and the full results.
+
+\subsection{Parametrization, starts and diagnostics}
+\label{app:multidetail}
+
+The parameter vector of the fit~\eqref{eq:multimodel} is
+$p=(z_2,\dots,z_n,\ln t_1,\dots,\ln t_n)$, with $a={\rm softmax}(0,z_2,\dots,z_n)$. The
+softmax keeps every $a_i$ positive with $\sum_ia_i=1$ (\code{sum\_to\_one}), and the logarithms
+make the problem independent of the time unit. The $t_i$ are confined to
+$[\dt/10,\,100\,t^{(m)}_{\max}]$. The minimization uses SciPy's trust-region-reflective
+\code{least\_squares}\cite{Branch1999,Virtanen2020} with the analytic Jacobian, from eight
+starts (one with log-spaced $t_i$, seven log-uniform with a fixed seed), and keeps the lowest
+cost.
+
+Fitting a sum of exponentials is the classic ill-conditioned inverse
+problem:\cite{Lanczos1956,IstratovVyvenko1999,HolmstromPetersson2002} exponentials with nearby
+rates are almost linearly dependent, so a small change in the data moves the parameters a lot
+while hardly changing the fit. The code reports three diagnostics: the condition number
+$\kappa$ of the correlation matrix of $\hat p$ (from $(J_p^{\sf T}J_p)^{-1}$; $\kappa>10^4$
+means that some parameters are not separately determined); \code{n\_distinct}, the number of
+starts that reach the best cost with different $t_i$ (a flat valley); and $\chi^2/\nu$ with
+$\nu$ the number of lags minus the number of parameters. Its error bars come from
+$(J_p^{\sf T}WJ_p)^{-1}$ by the delta method and share the defect of $V_{\rm rep}$
+[Eq.~\eqref{eq:sandwich}].
+
+\subsection{\texorpdfstring{$\chi^2$}{Chi-squared} under correlated noise}
+\label{app:chi2}
+
+Linearizing at the pseudo-true parameters (the noise-free fit, which is the truth when $n$ is
+right) gives
+\begin{equation}
+\E\chi^2_{\min}\approx\frac{\tr[(I-H)\Sigma]+\|r_0\|^2}{\hat\sigma_C^2},\qquad H=JG,
+\label{eq:chi2}
+\end{equation}
+where $H$ is the hat matrix and $r_0$ the misfit of the noise-free fit. Because the noise of
+$\Chat$ is smooth on the scale of the window, a few exponentials absorb most of it. The number
+of independent noise components in the window is measured by
+\begin{equation}
+\nu_{\rm eff}=\frac{[\tr(W\Sigma)]^2}{\tr[(W\Sigma)^2]},
+\label{eq:nueff}
+\end{equation}
+which is 1.7 for $[0,6~{\rm ns}]$, against 6001 lags. For the toy at 3~\usec{},
+Eq.~\eqref{eq:chi2} gives $\E\chi^2/\nu=0.23$, 0.19 and 0.17 for $n=2$, 3 and 4. A value of
+$\chi^2/\nu\approx0.1$ is what any reasonable fit returns, and says nothing about whether $n$ is
+right.
+
+\paragraph*{Derivation.} Let $\Chat=f_0+r_0+\delta C$, where $f_0$ is the noise-free fit and
+$r_0=C-f_0$ its misfit, which is $W$-orthogonal to the columns of $J$. To first order the fitted
+residual is $(I-H)(r_0+\delta C)$ with $H=JG$, and $(I-H)^{\sf T}W(I-H)=W(I-H)$, so
+$\E\chi^2_{\min}=r_0^{\sf T}Wr_0+\tr[W(I-H)\Sigma]$, which is Eq.~\eqref{eq:chi2} for
+$W=\hat\sigma_C^{-2}I$. Before any fitting, $\tr(W\Sigma)$ per lag is 0.81 on
+$[0,6~{\rm ns}]$: the true noise is smaller than $\hat\sigma_C$ at short lags. If $\delta C$ is
+Gaussian, $\delta C^{\sf T}W\delta C$ has mean $\tr(W\Sigma)$ and variance
+$2\tr[(W\Sigma)^2]$; matching a scaled $\chi^2$ distribution to these two moments gives
+$\nu_{\rm eff}$ of Eq.~\eqref{eq:nueff}.
+
+\subsection{Results}
+\label{sec:res:multi}
+
+\paragraph*{Noise-free fits.} On $[0,6~{\rm ns}]$ the four-exponential fit recovers the four
+modes exactly, with $\kappa=2.5\times10^5$. The two-exponential fit lumps the three fast modes
+into one term ($a=0.296$, $t=24.3$~ps) and misses $C$ by up to 0.062 at short lags, which is
+$3.5\sigma_C$ at 3~\usec{}. The three-exponential fit merges the 60 and 26~ps modes into one at
+44.5~ps ($a=0.183$) and fits within 0.004 ($0.2\sigma_C$).
+
+\begin{table}
+% Alt text: For two, three and four terms: the fraction of ill-conditioned fits, of runaway
+% terms and of flat valleys, the median, mean and expected chi-squared per degree of freedom,
+% and percentiles of the slowest fitted term.
+\caption{Fits with three or four terms are often ill-conditioned or run away, and every $\chi^2$
+is far below one. Multi-exponential fits to 500 Gaussian trajectories: fraction of fits with
+condition number $\kappa>10^4$, with a runaway term ($t_i\ge0.99\times100\,t^{(m)}_{\max}$), and
+with \code{n\_distinct}$>0$; median and mean $\chi^2/\nu$ and the expectation of
+Eq.~\eqref{eq:chi2}; and percentiles of the slowest term. A 90th percentile of
+$6\times10^5$~ps means that more than 10\% of the fits have a runaway slowest term.}
+\label{tab:multi}
+\begin{ruledtabular}
+\begin{tabular}{lccc}
+ & $n=2$ & $n=3$ & $n=4$\\
+\hline
+$\kappa>10^4$ & 0\% & 22\% & 82\%\\
+runaway term & 0\% & 14\% & 22\%\\
+\code{n\_distinct}$>0$ & 0\% & 0\% & 35\%\\
+median $\chi^2/\nu$ & 0.16 & 0.064 & 0.051\\
+mean $\chi^2/\nu$ & 0.22 & 0.13 & 0.12\\
+$\E\chi^2/\nu$, Eq.~\eqref{eq:chi2} & 0.23 & 0.19 & 0.17\\
+slowest $t_i$, 10th pct.\ (ps) & 1673 & 1688 & 1688\\
+\phantom{slowest $t_i$,} median (ps) & 1833 & 1895 & 1957\\
+\phantom{slowest $t_i$,} 90th pct.\ (ps) & 2035 & $6\times10^5$ & $6\times10^5$\\
+its $a_i$, 10th pct. & 0.678 & 0.029 & 0.008\\
+\phantom{its $a_i$,} median & 0.704 & 0.697 & 0.668\\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\paragraph*{Replicas.} Table~\ref{tab:multi} and Fig.~\ref{fig:multi} summarize the fits to the
+Gaussian trajectories. The two-exponential fit is stable ($\kappa\approx8$, no runaway terms)
+and gives the slow mode more precisely than the tail fit, with a small bias from lumping the
+fast modes ($t_1$: median 1833~ps, 10--90\% range 1673--2035~ps; $a_1$: 0.704, range
+0.678--0.726; noise-free 1839.5~ps and 0.704). Its second term (24~ps, weight 0.30) is a blend
+of the three fast modes. With $n=3$ the slowest term runs away to the upper bound with a tiny
+amplitude in 14\% of the replicas; \code{coeffs[0]} is then not $a_1$. With $n=4$,
+$\kappa>10^4$ in 82\% of the fits, 22\% have a runaway term, and 35\% have several starts that
+reach the same cost with different timescales. The 60 and 26~ps modes are both recovered within
+20\% in 1.8\% of the replicas. At the truth the sandwich gives relative errors of 4.4 and 4.8
+for $t_2$ and $t_3$; a 10\% precision would take 6--7~ms of trajectory.
+
+For $n=2$ the $\chi^2$ values follow Eq.~\eqref{eq:chi2}: the mean $\chi^2/\nu$ over the
+replicas is 0.22, against 0.23. For $n=3$ and 4 the fits absorb more of the noise than the
+linearization at the noise-free fit allows (means 0.13 and 0.12, against 0.19 and 0.17). The
+medians are 0.16, 0.064 and 0.051 for $n=2$, 3 and 4, and 99\% of all fits have $\chi^2/\nu<1$,
+although the noise-free two-exponential fit misses $C$ by up to $3.5\sigma_C$. That misfit adds
+only 0.034 to $\chi^2/\nu$ because it is confined to the first 100~ps of a 6~ns window. For
+two-state $u$ the medians are 0.34, 0.18 and 0.17.
+
+% =====================================================================
+\section{Test data and complete results}
+\label{app:protocol}
+
+This appendix supports Sec.~\ref{sec:protocol}: the noise models, the noise-free results, the
+complete table of replica results, and the scripts that produce every number.
+
+\subsection{Noise models}
+\label{app:synth}
+
+\paragraph*{Truth.} All tests use the toy~\eqref{eq:toy} with $\dt=1$~ps, 20\,000 lags
+(20~ns) and $T=3$~\usec{} ($N=3\times10^6$ frames).
+
+\paragraph*{Noise models.} (1)~\emph{Bartlett draws}: synthetic $\Chat$ with mean
+$\rho_j-b(1-\rho_j)$ and exactly the covariance~\eqref{eq:bartlett}, generated from the
+moving-average form of Bartlett's formula (\code{bartlett\_draws}, Algorithm~\ref{alg:bartlett});
+no trajectory is involved. (2)~\emph{Gaussian trajectories}: $u=\sum_i\sqrt{a_i}\,x_i$, with the
+$x_i$ independent unit-variance first-order autoregressive [AR(1)] processes
+$x_{k+1}=\phi_ix_k+(1-\phi_i^2)^{1/2}\xi_k$, $\phi_i=e^{-\dt/t_i}$, started in equilibrium, so
+that the ACF of $u$ is exactly Eq.~\eqref{eq:toy}; $\Chat$ is computed with \code{compute\_acf}
+as in production. (3)~\emph{Two-state trajectories}: the slow component $x_1$ is replaced by a
+standardized two-state Markov chain with relaxation time $t_1$ and rare-state population
+$q=0.03$ (geometric dwell times). The ACF is still exactly Eq.~\eqref{eq:toy}, but $u$ is
+bimodal. The expected number of round trips is $\nrt=47.2$ (realized: $47.0\pm6.5$).
+
+\paragraph*{Replicas and predictions.} Five hundred replicas of each model (seeded from one
+\code{SeedSequence}) go through exactly the three calls of Listing~\ref{lst:snippet}, plus side
+fits: the local fit alone, a fit on the fixed window~\eqref{eq:tmax}, the log-linear fit, a
+$\tmin$ scan at the replica's own $\tmax$, and the same $\Chat$ thinned to $\dt=10$~ps. A further
+1500 Bartlett draws at $T=1$, 3, 10, 30 and 100~\usec{} (300 each) test the scaling with run
+length. Each spread is compared with the linear-response prediction~\eqref{eq:biasresp},
+evaluated at the exact model on the window that the exact curve gives
+[Eqs.~\eqref{eq:window} and \eqref{eq:tmax}]. We report means and standard deviations (sd), and
+medians for heavy-tailed quantities.
+
+\paragraph*{Bartlett draws.} Bartlett's formula~\eqref{eq:bartlett} is the covariance of the
+moving average\cite{BrockwellDavis1991}
+\begin{equation}
+\sqrt N\,(\Chat_h-\rho_h)\approx\sum_{k\ge1}\bigl(\rho_{k+h}+\rho_{|k-h|}-2\rho_h\rho_k\bigr)W_k,
+\label{eq:ma}
+\end{equation}
+with $W_k$ independent standard normal variables. The function \code{bartlett\_draws} samples
+Eq.~\eqref{eq:ma} directly (Algorithm~\ref{alg:bartlett}): one FFT convolution per batch of
+draws, with no $K\times K$ covariance matrix.
+
+\paragraph*{Gaussian trajectories.} Each component is an AR(1) process
+$x_{k+1}=\phi x_k+(1-\phi^2)^{1/2}\xi_k$ with $\phi=e^{-\dt/t_i}$ and $x_0\sim\mathcal N(0,1)$,
+generated with a linear filter. Its ACF is exactly $\phi^{|k|}$, so $u=\sum_i\sqrt{a_i}\,x_i$
+has exactly the ACF~\eqref{eq:toy}.
+
+\paragraph*{Two-state trajectories.} The slow component is a two-state Markov chain with
+per-frame switching probabilities $p_{AB}=q(1-\lambda)$ and $p_{BA}=(1-q)(1-\lambda)$,
+$\lambda=e^{-\dt/t_1}$. Its stationary population of $B$ is $q$ and its second eigenvalue is
+$1-p_{AB}-p_{BA}=\lambda$, so the standardized indicator $s=(h-q)/\sqrt{q(1-q)}$ has the ACF
+$\lambda^{|k|}=e^{-t/t_1}$ exactly. The chain is generated from geometric dwell times, starting
+in its stationary distribution.
+
+\subsection{Noise-free toy}
+\label{sec:res:nf}
+
+Table~\ref{tab:toy} collects the exact properties of the toy~\eqref{eq:toy}, which serve as the
+truth throughout. Its slow mode resembles the two-state relaxation of the project's solvated
+alanine-dipeptide coordinate ($t_1\approx1.85$~ns), and the 60 and 26~ps modes are deliberately
+close, to test whether a fit can separate them.
+
+\begin{table}
+% Alt text: The four weights and timescales of the toy model and the exact values of every
+% derived quantity used as truth: integrated time, one-frame time, fast timescale, gap,
+% purity, noise level, noise correlation length and the tail window.
+\caption{The toy model, Eq.~\eqref{eq:toy}, and the exact quantities used as truth
+throughout. The noise quantities refer to $T=3$~\usec{}.}
+\label{tab:toy}
+\begin{ruledtabular}
+\begin{tabular}{lll}
+Quantity & Value & Eq.\\
+\hline
+$a_i$ & 0.7, 0.1, 0.1, 0.1 & \eqref{eq:toy}\\
+$t_i$ (ps) & 1850, 60, 26, 2 & \eqref{eq:toy}\\
+$\tint$ (ps) & 1303.8 & \eqref{eq:timescales}\\
+$\tau_0$ (ps) & 17.89 ($\dt\to0$), 21.64 ($\dt=1$~ps) & \eqref{eq:timescales}, \eqref{eq:tau0}\\
+$\tau_R$ (ps) & 29.33 & \eqref{eq:split}\\
+$g$ & 63.07 & \eqref{eq:split}\\
+$P$ & 0.7048 & \eqref{eq:identity}\\
+$\int_0^\infty C^2dt$ (ps) & 466.1 & \\
+$\sigma_C$ & 0.01763 & \eqref{eq:sigmaC}\\
+$\ell_C$ (ps) & 7294 & \eqref{eq:sigmaC}\\
+$\tmax$, $\tmin$ (ps) & 4778, 478 & \eqref{eq:tmax}\\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+Table~\ref{tab:nf} lists what the three calls of Listing~\ref{lst:snippet} return on the exact
+toy ACF. Without \code{num\_frames} there is no noise estimate (\code{acf\_sigma} returns
+\code{None}), so the tail window becomes $[0.1,1]\times t_{\rm last}=[2000,19\,999]$~ps and all
+fits are unweighted. The tail fit then recovers $t_1$ and $a_1$ to machine precision, the
+tail-corrected integral gives $\tint$ exactly, and the Sokal integral is 3.3\% low, as
+Eq.~\eqref{eq:sokalbias} predicts. The returned $\hat\tau_0=21.64$~ps is the one-frame chord,
+not the $\dt\to0$ value of 17.89~ps. The budget of the small $\tau_R$ bias is in
+Appendix~\ref{sec:res:tauR}, the contamination test in Appendix~\ref{app:contam}, the
+frame-spacing test in Appendix~\ref{app:dt}, and the noise-free multi-exponential fits in
+Appendix~\ref{sec:res:multi}.
+
+\begin{table}
+% Alt text: What the three calls return on the exact toy ACF, field by field, next to the
+% exact values; the tail fit and integrated time are exact, the Sokal integral is 3 percent
+% low, and the multi-exponential fits lump the fast modes for two and three terms.
+\caption{On the noise-free toy the code returns the exact slow mode and integrated time.
+Output of Listing~\ref{lst:snippet} on the noise-free toy ($\dt=1$~ps, 20\,000 lags, no
+\code{num\_frames}), against the exact values. Times in ps.}
+\label{tab:nf}
+\begin{ruledtabular}
+\footnotesize
+\begin{tabular}{llll}
+Quantity & Field & Returned & Exact\\
+\hline
+$\hat\tau_0$ & \code{ts.tau\_0} & 21.644 & 21.644\footnote{One-frame chord; the $\dt\to0$ limit is 17.89~ps.}\\
+$\hat\tau_S$ ($W$) & \code{ts.tau\_int\_sokal} & 1260.9 (6305) & 1303.8\\
+$\hat\tau_{\rm int}$ & \code{ts.tau\_int} & 1303.80 & 1303.80\\
+$\hat t_1$, $\hat a_1$ & \code{ts.t1}, \code{ts.a1} & 1850.0, 0.7000 & 1850, 0.7\\
+$\hat P$ & \code{ts.purity} & 0.7048 & 0.7048\\
+$\hat a_{\rm loc}$ & \code{sm.a1} & 0.70035 & 0.7\\
+$\hat\tau_R$ & \code{sm.tau\_R} & 28.98 & 29.33\\
+$\hat g$ & \code{sm.gap} & 63.84 & 63.07\\
+$\varepsilon_{\rm id}$ & \code{sm.identity\_error} & 0.53 & 0\\
+$\hat\tau_R$, default & ($W_R=232$) & 28.93 & 29.33\\
+$\varepsilon_{\rm id}$, default & & $-0.13$ & 0\\
+\hline
+$n=2$: $a_i$ & \code{multi[2]} & 0.704, 0.296 & \\
+\phantom{$n=2$:} $t_i$ & & 1839.5, 24.3 & \\
+$n=3$: $a_i$ & \code{multi[3]} & 0.701, 0.183, 0.116 & \\
+\phantom{$n=3$:} $t_i$ & & 1848.5, 44.5, 2.61 & \\
+$n=4$ & \code{multi[4]} & exact & Eq.~\eqref{eq:toy}\\
+$\kappa$ ($n=2,3,4$) & \code{.cond} & 7.9, 632, $2.5\times10^5$ & \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\subsection{All estimators}
+\label{app:all}
+
+Table~\ref{tab:replicas} collects every estimator, and Fig.~\ref{fig:forest} shows the same
+results as relative errors.
+
+\begin{table*}
+% Alt text: Every estimator of the snippet over 500 replicas for Bartlett draws, Gaussian
+% and two-state trajectories, with the true value, the predicted standard deviations and the
+% reported errors.
+\caption{The complete replica results. Every estimator of the snippet over 500 replicas at
+$T=3$~\usec{}: mean $\pm$ sd (median in brackets for heavy-tailed quantities). ``Sandwich'' is
+the linear-response sd, Eq.~\eqref{eq:biasresp}, with Bartlett's covariance; ``model'' adds the
+two-state term, Eq.~\eqref{eq:twostate}; both are evaluated on fixed windows, the exact-curve
+ones for the tail fit and the Sokal integral. The ``fixed window'' rows refit every replica on
+$[478,4778]$~ps. ``Reported'' is the mean error returned by the fit. Times in ps.}
+\label{tab:replicas}
+\begin{ruledtabular}
+\begin{tabular}{llllllll}
+Estimator & Truth & Bartlett draws & Gaussian traj. & Sandwich & Two-state traj. & Model & Reported\\
+\hline
+$\hat t_1$, tail fit & 1850 & $1877\pm199$ & $1885\pm181$ & 164 & $1893\pm498$ & 437 & 4.6\\
+$\hat t_1$, fixed window & 1850 & $1847\pm167$ & $1859\pm154$ & 164 & $1827\pm424$ & 437 & \\
+$\hat t_1$, local fit & 1850 & $1843\pm89$ & $1847\pm95$ & 94 & $1830\pm322$ & 327 & 16.7\\
+$\hat a_1$, tail fit & 0.700 & $0.695\pm0.032$ & $0.693\pm0.032$ & 0.028 & $0.686\pm0.073$ & 0.070 & 0.0015\\
+$\hat a_1$, fixed window & 0.700 & $0.702\pm0.026$ & $0.700\pm0.027$ & 0.028 & $0.703\pm0.070$ & 0.070 & \\
+$\hat a_1$, local fit & 0.700 & $0.7005\pm0.0090$ & $0.6999\pm0.0094$ & 0.0093 & $0.692\pm0.045$ & 0.045 & 0.0025\\
+$\hat P$ & 0.705 & $0.701\pm0.025$ & $0.700\pm0.025$ & & $0.692\pm0.064$ & & \\
+$\hat\tau_{\rm int}$, tail-corrected & 1303.8 & $1312\pm101$ & $1315\pm92$ & 92 & $1299\pm306$ & 303 & \\
+$\hat\tau_S$, Sokal $c=5$ & 1303.8 & $1260\pm98$ & $1263\pm88$ & 83 & $1234\pm292$ & 267 & \\
+$\hat\tau_0$ & 21.64 & $21.63\pm0.56$ & $21.61\pm0.56$ & 0.55 & $21.39\pm3.07$ & 3.17 & \\
+$\hat\tau_R$, \code{split\_window} & 29.33 & $28.64\pm2.61$ & $28.88\pm2.91$ & 2.82 & $28.36\pm6.13$ & 6.18 & \\
+$\hat\tau_R$, default & 29.33 & $39.7\pm32.8$ [28.5] & $39.6\pm29.9$ [29.6] & 14.4\footnote{At the noise-free window $W_R=232$~ps; misses the feedback through the random $W_R$.} & $47.1\pm53.6$ [26.8] & & \\
+$\hat g$, \code{split\_window} & 63.07 & $65.9\pm8.0$ & $65.7\pm7.3$ & & $69.3\pm25.2$ & & \\
+$\hat g$, default & 63.07 & $63.8\pm26.5$ & $62.5\pm25.7$ & & $75.8\pm53.3$ & & \\
+$\varepsilon_{\rm id}$, \code{split\_window} & 0 & $12\pm52$ & $13\pm50$ & & $25\pm124$ & & \\
+$\varepsilon_{\rm id}$, default & 0 & $-0.2\pm6.8$ & $-0.4\pm6.3$ & & $2.6\pm9.0$ & & \\
+$\tmax$ & 4778 & $4866\pm744$ & $4878\pm678$ & & $4780\pm1220$ & & \\
+$\hat\sigma_C$ & 0.01763 & $0.01765\pm0.00059$ & $0.01766\pm0.00056$ & & $0.0174\pm0.0022$ & & \\
+\end{tabular}
+\end{ruledtabular}
+\end{table*}
+
+\begin{figure}
+\includegraphics[width=\columnwidth]{figures/fig4_forest.pdf}
+% Alt text: Forest plot of the relative error of every estimator for three noise models, with
+% the mean as a symbol and the 16th to 84th percentile range as a bar; two-state bars are
+% widest, and the default fast timescale and gap have the widest bars of all.
+\caption{Two-state dynamics widens every spread, and the default $\hat\tau_R$ and $\hat g$
+have the widest spreads of all. Relative error of every estimator of the snippet for the three
+noise models: mean (symbol) and 16th--84th percentile range (bar) over 500 replicas at
+3~\usec{}. Truth from Table~\ref{tab:toy}; for $\hat\tau_0$ the one-frame chord at $\dt=1$~ps.
+The default $\hat\tau_R$ and $\hat g$ subtract the tail fit and integrate $R$ to a Sokal
+window.}
+\label{fig:forest}
+\end{figure}
+
+\subsection{Code and scripts}
+\label{app:code}
+
+This paper describes the modules \code{analysis.py}, \code{compute.py} and \code{toy.py} of
+\code{vac\_metad/\allowbreak acf/} as of 20 November 2026, as in the project copy in
+\code{code/\allowbreak acf/}. The GitHub copies differ only in a header docstring, blank lines,
+and an input check in \code{toy\_model}. The scripts in \code{scripts/} next to this paper
+reproduce every number, table and figure: \code{common.py} (toy constants, trajectory
+generators, the per-replica analysis), \code{noisefree.py} (Tables~\ref{tab:dt} and
+\ref{tab:nf}, the $\tmin$ scan), \code{theory.py} (every linear-response prediction),
+\code{run\_replicas.py} (the replicas; about 18 minutes on four cores), \code{summarize.py},
+\code{make\_figures.py} and \code{check\_gauss\_corr.py}. All random numbers derive from
+\code{numpy.random.SeedSequence(20261120)} (777 for the check set). Their outputs are in
+\code{data/}.
+
+% =====================================================================
+\section{Limitations and recommendations}
+\label{sec:limits}
+
+The list below collects what the tests show, from the most to the least consequential. Each
+item names the code it concerns and a remedy.
+
+\begin{enumerate}
+\item \textbf{Reported errors.} The errors that the fits return assume independent lags: these
+are \code{a1\_err} and \code{t1\_err} of \code{fit\_slow\_exponential} and
+\code{acf\_timescales}, and \code{coeffs\_err} and \code{timescales\_err} of
+\code{fit\_multi\_exponential}. They are 20--40 times too small for Gaussian $u$ and 50--100
+times for two-state $u$, and the factor changes with $\dt$ and $T$ (Tables~\ref{tab:ratio} and
+\ref{tab:replicas}). Do not use them as error bars. The sandwich $G\Sigma G^{\sf T}$ with the
+Bartlett covariance costs one matrix product and was within 20\% here; a parametric bootstrap
+with \code{bartlett\_draws} gives the same for Gaussian $u$.
+
+\item \textbf{Gaussian noise model.} The functions \code{bartlett\_sigma} and
+\code{bartlett\_draws} assume Gaussian statistics. For bimodal $u$ the noise of $\Chat$ is 2--6
+times larger (Fig.~\ref{fig:noise}), and errors built on them are too small by the same factor.
+For two-state-like $u$, add the excursion term~\eqref{eq:twostate} with $q$ and $t_1$ measured
+from the run, or use independent runs or blocks that each contain many round
+trips.\cite{FlyvbjergPetersen1989} The \code{noise\_factor} argument cannot stand in for this:
+it scales $\hat\sigma_C$ by one number, while the excess varies from 5.7 at 10~ps to 1.7 at
+6~ns, and it would still leave the correlations out.
+
+\item \textbf{Slow-mode weight.} The tail-fit $\hat a_1$ that \code{acf\_timescales} returns is
+3.4 times noisier than the local $\hat a_1$ of \code{slow\_mode\_analysis(...,
+split\_window=...)} at 3~\usec{}, and 6.7 times at 100~\usec{}. Report the local value. For
+two-state $u$ both are limited by the population floor~\eqref{eq:floor}; report $\nrt$ with
+$\hat a_1$.
+
+\item \textbf{The rule $\tmin=0.1\,\tmax$.} It ignores $t_2$, the quantity that sets the
+contamination [Eq.~\eqref{eq:tminrule}]. For the toy it costs precision ($\sd\hat a_1=0.028$
+instead of 0.018 at $\tmin=180$~ps) and makes the tail-fit errors fall more slowly than
+$T^{-1/2}$; for a second mode at 400~ps it would leave a $-3\%$ bias in $t_1$. Choose $\tmin$
+from Eq.~\eqref{eq:tminrule} with an estimate of $t_2$ (the second term of a two-exponential fit
+is a lower bound), or scan $\tmin$ and look for a plateau within the predicted scatter.
+
+\item \textbf{Random $\tmax$.} The window end depends on the noise and correlates with
+$\hat t_1$ (0.83--0.92). It adds about 20\% to the scatter of the tail-fit $\hat t_1$ and
+$\hat a_1$ for Gaussian $u$ (5--17\% for two-state $u$) and makes runs with different noise use
+different windows. When comparing coordinates or runs, fix the window.
+
+\item \textbf{Default split.} Without \code{split\_window}, $\hat\tau_R$ and $\hat g$ are
+heavy-tailed (sd 100\% of $\tau_R$), because the tail-fit amplitude error enters with a lever
+of about 600~ps and the Sokal window on $R$ feeds back on it. Make \code{split\_window} the
+default, with $\tlo$ chosen like $\tmin$ above.
+
+\item \textbf{Identity check with \code{split\_window}.} The defect $\varepsilon_{\rm id}$ then
+measures $\hat a_{\rm loc}-\hat a_{\rm tail}$ [Eq.~\eqref{eq:eidsplit}], not whether $\hat R$
+has died out. Either evaluate it with the tail amplitude, where it is a genuine check
+[Eq.~\eqref{eq:eiddefault}], or report the amplitude difference directly.
+
+\item \textbf{Resolution flag.} The threshold $\hat r(\dt)>1/e$ passes a $\hat\tau_R$ that is
+10\% high (Table~\ref{tab:dt}). For the toy, $\hat r(\dt)>0.5$ would hold the bias to 3\%. A
+flag based on the trapezoid bias~\eqref{eq:trap} of a fitted fast mode would be more general.
+
+\item \textbf{The one-frame time depends on $\dt$.} It is a one-frame chord, not $-1/C'(0)$.
+Compare $\hat\tau_0$ only between runs with the same frame spacing, and quote $\dt$ with it.
+
+\item \textbf{Sokal window.} With $c=5$ the Sokal estimate is $-3\%$ biased when $a_1=0.7$
+[Eq.~\eqref{eq:sokalbias}], and the Madras--Sokal error formula overestimates its scatter by
+20--40\% (116~ps against 88--98~ps observed). Prefer the tail-corrected $\hat\tau_{\rm int}$, or
+use $c\ge8$ (bias $-0.4\%$).
+
+\item \textbf{Multi-exponential fits.} From 3~\usec{} of data the toy supports two
+exponentials. With $n=3$ the 60 and 26~ps modes merge into one term and 14\% of the fits run
+away. With $n=4$, 82\% of the fits are ill-conditioned ($\kappa>10^4$) and both modes are
+recovered within 20\% in under 2\% of them. A value $\chi^2/\nu\approx0.1$, found for every $n$,
+says nothing about which $n$ is right. Use $n=2$ as a smooth summary, read $\kappa$ and
+\code{n\_distinct} before interpreting any $t_i$ beyond the first, and do not read the slowest
+term of an $n\ge3$ fit as $a_1$ without checking that it has not run away.
+
+\item \textbf{Constant $\hat\sigma_C$.} Every lag gets the large-lag error, which is too large
+at short lags: 15 times at 1~ps, 4.7 times at 10~ps and 1.8 times at 300~ps
+(Fig.~\ref{fig:noise}). This weights the start of the window too little. Supplying the per-lag
+Bartlett sd as \code{ct\_err} (the \code{sigma} field of \code{bartlett\_draws} already holds
+it) would fix the weights; it would not fix the reported errors, which also need the
+correlations.
+
+\item \textbf{Bias of $\Chat$.} For Gaussian $u$ it is negligible. The function
+\code{bartlett\_draws} includes the mean-subtraction term $-b(1-\rho)$ but not the ratio term of
+Eq.~\eqref{eq:bias} ($-0.0003$ at 1~ns). For two-state $u$ the bias reaches $-0.01$ and shifts
+$\hat a_1$ by $-0.008$, a fifth of its scatter.
+
+\item \textbf{Scope of the test.} The toy has a large gap ($g=63$) and a slow mode that is
+well separated from the rest. Coordinates with a smaller gap, or with a second mode near
+$t_1$, will show larger contamination, and Eq.~\eqref{eq:tminrule} becomes the binding
+constraint on the window.
+\end{enumerate}
+
+In short: take $a_1$ from the local fit, $t_1$ from the tail (or the local) fit, $\tint$ from
+the tail-corrected integral, $\tau_R$ and $g$ only with \code{split\_window}, and every error
+bar from $G\Sigma G^{\sf T}$ or a bootstrap, never from the fit's own covariance.
+
+% =====================================================================
+\section{Algorithm specifications}
+\label{app:alg}
+
+Table~\ref{tab:symbols} maps the symbols of this paper to the arguments and fields of the code.
+Algorithms~\ref{alg:window}--\ref{alg:ts} specify \code{acf\_timescales} and the functions it
+calls, Algorithm~\ref{alg:sm} specifies \code{slow\_mode\_analysis}, Algorithm~\ref{alg:multi}
+\code{fit\_multi\_exponential}, and Algorithm~\ref{alg:bartlett} the Bartlett draws of
+Appendix~\ref{app:synth}. The ACF object carries \code{t}, \code{ct}, \code{frametime},
+\code{num\_frames} (\code{None} for a noise-free ACF) and optionally \code{ct\_err}.
+
+\begin{table}
+% Alt text: Each symbol of the paper next to the name of the code argument or output field it
+% corresponds to, with defaults and the equation that defines it.
+\caption{Each symbol of this paper has a name in the code. Symbols, the corresponding code
+arguments (with defaults) and output fields.}
+\label{tab:symbols}
+\begin{ruledtabular}
+\footnotesize
+\begin{tabular}{lll}
+Symbol & Code & Meaning\\
+\hline
+$\dt$, $N$ & \code{frametime}, \code{num\_frames} & frame spacing, frames\\
+$t_j$, $\Chat_j$ & \code{t[j]}, \code{ct[j]} & lag, ACF estimate\\
+$\hat\sigma_C$ & \code{bartlett\_sigma} & Eq.~\eqref{eq:sigmahat}\\
+ & \code{noise\_factor=1} & multiplies $\hat\sigma_C$\\
+$k_\sigma$, $f$ & \code{k\_sigma=3}, \code{t\_min\_frac=0.1} & Eq.~\eqref{eq:window}\\
+$\tmin$, $\tmax$ & \code{.t\_min}, \code{.t\_max} & tail window\\
+$\hat a_1$, $\hat t_1$ & \code{.a1}, \code{.t1} & slow mode\\
+$c$, $W$ & \code{c\_window=5}, \code{.tau\_int\_window} & Eq.~\eqref{eq:sokal}\\
+$\hat\tau_S$, $\hat\tau_{\rm int}$ & \code{.tau\_int\_sokal}, \code{.tau\_int} & Eqs.~\eqref{eq:sokal}, \eqref{eq:tailcorr}\\
+$\hat\tau_0$, $\hat P$ & \code{.tau\_0}, \code{.purity} & Eqs.~\eqref{eq:tau0}, \eqref{eq:identity}\\
+$[\tlo,\thi]$ & \code{split\_window} & local window\\
+$c_R$ & \code{c\_window\_R=8} & default $R$ window\\
+$\hat\tau_R$, $W_R$ & \code{.tau\_R}, \code{.R\_window} & Eq.~\eqref{eq:tauRhat}\\
+$\hat g$, $\varepsilon_{\rm id}$ & \code{.gap}, \code{.identity\_error} & Eqs.~\eqref{eq:tauRhat}, \eqref{eq:eid}\\
+$n$, $t^{(m)}_{\max}$ & \code{n\_terms}, \code{t\_max} & Eq.~\eqref{eq:multimodel}\\
+$a_i$, $t_i$ & \code{.coeffs}, \code{.timescales} & slowest first\\
+$\kappa$, $\chi^2/\nu$ & \code{.cond}, \code{.chi2\_dof} & Appendix~\ref{app:multidetail}\\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\subsection{\texorpdfstring{\code{acf\_timescales}}{acf\_timescales}}
+\label{app:ts}
+
+\begin{algbox}{\code{fit\_window}: the tail window.\label{alg:window}}
+\begin{algorithmic}[1]
+\Require ACF; optional $\tmin$, $\tmax$; $k_\sigma=3$, $f=0.1$
+\If{$\tmax$ not given}
+  \State $\sigma_j\gets$ \code{ct\_err}$_j$ if present; else \code{noise\_factor}$\,\times\,\hat\sigma_C$ [Eq.~\eqref{eq:sigmahat}] for all $j$ if $N$ is known; else none
+  \If{no $\sigma$} \State $\tmax\gets t_{\rm last}$
+  \Else
+    \State $j^*\gets$ first $j\ge1$ with $\Chat_j<k_\sigma\sigma_j$
+    \State $\tmax\gets t_{j^*-1}$ ($t_{\rm last}$ if there is no such $j$)
+  \EndIf
+\EndIf
+\If{$\tmin$ not given} \State $\tmin\gets f\,\tmax$ \EndIf
+\State error if $\tmin\ge\tmax$
+\Ensure $(\tmin,\tmax)$
+\end{algorithmic}
+\end{algbox}
+
+\begin{algbox}{\code{fit\_slow\_exponential}: one exponential on a window.\label{alg:fit}}
+\begin{algorithmic}[1]
+\Require ACF; window arguments; \code{method}; \code{unit\_amplitude}
+\State $(\tmin,\tmax)\gets$ Algorithm~\ref{alg:window}; $\sigma_j$ as in Algorithm~\ref{alg:window}
+\State $S\gets\{j:\tmin\le t_j\le\tmax\}$; $S_+\gets\{j\in S:\Chat_j>0\}$; error if $|S_+|<2$
+\State Weighted straight line $\ln\Chat_j=c-kt_j$ on $S_+$, with $\sigma(\ln\Chat_j)=\sigma_j/\Chat_j$
+  (unit weights and residual-scaled covariance if there is no $\sigma$; $c=0$ if
+  \code{unit\_amplitude}) $\to k$, $a=e^c$, and their errors
+\If{\code{method}$=$\code{"nonlinear"}}
+  \State Levenberg--Marquardt (\code{curve\_fit}) of $ae^{-kt}$ to $\{\Chat_j\}_{j\in S}$ from
+  $(a,k)$, with $\sigma_j$ and \code{absolute\_sigma=True} (no $\sigma$: unit weights,
+  covariance scaled by the residual variance) $\to(a,k)$, covariance $V_{\rm rep}$
+\EndIf
+\State $t_1\gets1/k$, $\sd(t_1)\gets\sd(k)/k^2$
+\Ensure \code{a1}, \code{t1}, \code{a1\_err}, \code{t1\_err}, \code{t\_min}, \code{t\_max}, \code{num\_points}
+\end{algorithmic}
+\end{algbox}
+
+\begin{algbox}{Running integral, Sokal window and tail correction.\label{alg:sokal}}
+\begin{algorithmic}[1]
+\Require $\Chat_j$, $\dt$; $c$; tail parameters $(\hat a,\hat t,\tmax)$
+\State $I_0\gets0$; $I_k\gets I_{k-1}+\tfrac{\dt}{2}(\Chat_{k-1}+\Chat_k)$ \Comment{trapezoid}
+\State $M\gets$ smallest $k\ge1$ with $k\dt\ge c\,I_k$ (last lag, with a warning, if none)
+\State $\hat\tau_S\gets I_M$, $W\gets t_M$
+\State $i\gets{\rm round}(\tmax/\dt)$; $\hat\tau_{\rm int}\gets I_i+\hat a\hat t\,e^{-\tmax/\hat t}$
+\Ensure $\hat\tau_S$, $W$, $\hat\tau_{\rm int}$
+\end{algorithmic}
+\end{algbox}
+
+\begin{algbox}{\code{acf\_timescales}.\label{alg:ts}}
+\begin{algorithmic}[1]
+\Require ACF; $c=5$; keyword arguments for Algorithm~\ref{alg:fit}
+\State fit $\gets$ Algorithm~\ref{alg:fit} (default window)
+\State $(\hat\tau_S,W)\gets$ Algorithm~\ref{alg:sokal} with $c$
+\State $\hat\tau_{\rm int}\gets$ Algorithm~\ref{alg:sokal} with (fit.$a_1$, fit.$t_1$, fit.$\tmax$)
+\State $\hat\tau_0\gets-\dt/\ln\Chat_1$ if $0<\Chat_1<1$, else NaN
+\State $\hat P\gets\hat\tau_{\rm int}/{\rm fit}.t_1$
+\Ensure \code{tau\_0}, \code{tau\_int\_sokal}, \code{tau\_int\_window}, \code{tau\_int},
+\code{t1}, \code{a1}, \code{t1\_err}, \code{a1\_err}, \code{purity}, \code{t\_min}, \code{t\_max}
+\end{algorithmic}
+\end{algbox}
+
+\subsection{\texorpdfstring{\code{slow\_mode\_analysis}}{slow\_mode\_analysis}}
+\label{app:sm}
+
+\begin{algbox}{\code{slow\_mode\_analysis}.\label{alg:sm}}
+\begin{algorithmic}[1]
+\Require ACF; $c_R=8$; \code{split\_window} $=$ \code{None} or $(\tlo,\thi)$
+\State tail $\gets$ Algorithm~\ref{alg:fit} (default window); $\hat t_1\gets$ tail.$t_1$
+\If{\code{split\_window} is \code{None}}
+  \State $\hat a\gets$ tail.$a_1$; $\hat R_j\gets\Chat_j-\hat a\,e^{-t_j/\hat t_1}$
+\Else
+  \State loc $\gets$ Algorithm~\ref{alg:fit} on $[\tlo,\thi]$
+  \State $\hat a\gets$ loc.$a_1$; $\hat R_j\gets\Chat_j-\hat a\,e^{-t_j/{\rm loc}.t_1}$
+\EndIf
+\State $w\gets1-\hat a$; if $w\le0$: $\hat\tau_R\gets$ NaN
+\State $I\gets$ running trapezoid of $\hat R/w$ (Algorithm~\ref{alg:sokal}, line 1)
+\State $M\gets$ Sokal window of $I$ with $c_R$ (default) or ${\rm round}(\tlo/\dt)$ (split)
+\State $\hat\tau_R\gets I_M$; $W_R\gets t_M$
+\State resolved $\gets[w>0$ and $\hat R_1/w>1/e]$
+\State $\hat\tau_{\rm int}\gets$ Algorithm~\ref{alg:sokal} with (tail.$a_1$, $\hat t_1$, tail.$\tmax$)
+\State $\hat g\gets\hat t_1/\hat\tau_R$; $\varepsilon_{\rm id}\gets\hat a\hat t_1+w\hat\tau_R-\hat\tau_{\rm int}$
+\Ensure \code{a1} ($=\hat a$), \code{a1\_tail}, \code{t1}, \code{tau\_R}, \code{R\_window},
+\code{tau\_R\_resolved}, \code{gap}, \code{tau\_int}, \code{identity\_error}, \code{t\_min},
+\code{t\_max}, \code{R}
+\end{algorithmic}
+\end{algbox}
+
+\subsection{\texorpdfstring{\code{fit\_multi\_exponential}}{fit\_multi\_exponential}}
+\label{app:multi}
+
+\begin{algbox}{\code{fit\_multi\_exponential} (with \code{sum\_to\_one}).\label{alg:multi}}
+\begin{algorithmic}[1]
+\Require ACF; $n$; $t^{(m)}_{\max}$ (default: Algorithm~\ref{alg:window} with $\tmin=0$); 8 starts; seed 0
+\State $\sigma_j\gets$ as in Algorithm~\ref{alg:window}, or 1 if none; $S\gets\{j:t_j\le t^{(m)}_{\max}\}$
+\State unpack: $p\mapsto(a,t)$ with $a={\rm softmax}(0,p_1,\dots,p_{n-1})$, $t_i=e^{p_{n-1+i}}$
+\State residual $r_j(p)=\bigl(\sum_ia_ie^{-t_j/t_i}-\Chat_j\bigr)/\sigma_j$, $j\in S$
+\State Jacobian $J_p=J_{(a,t)}\,\partial(a,t)/\partial p$, with $\partial a_i/\partial z_l=a_i(\delta_{il}-a_l)$, $\partial t_i/\partial\ln t_i=t_i$
+\State bounds: $z\in[-30,30]$; $\ln t_i\in[\ln(\dt/10),\ln(100\,t^{(m)}_{\max})]$
+\For{$k=0,\dots,7$}
+  \State $\ln t^{(0)}\gets$ linspace$(\ln(t^{(m)}_{\max}/2),\ln\dt,n)$ if $k=0$; else sorted uniform on $[\ln\dt,\ln t^{(m)}_{\max}]$
+  \State $z^{(0)}\gets0$; run \code{least\_squares} (trust-region reflective, \code{x\_scale="jac"})
+\EndFor
+\State best $\gets$ lowest cost; \code{n\_distinct} $\gets$ number of starts within a relative $10^{-6}$ of the best cost whose sorted $t$ differ from the best by more than 5\% in some $t_i$
+\State sort terms by $t_i$, slowest first
+\State $V_p\gets{\rm pinv}(J_p^{\sf T}J_p)$ (times $\chi^2/\nu$ if there is no $\sigma$); $V_{(a,t)}\gets MV_pM^{\sf T}$ with $M=\partial(a,t)/\partial p$
+\State $\kappa\gets$ cond of the correlation matrix of $V_p$; $\chi^2/\nu\gets2\,{\rm cost}/(|S|-2n+1)$
+\Ensure \code{coeffs}, \code{timescales}, \code{coeffs\_err}, \code{timescales\_err}, \code{corr},
+\code{cond}, \code{chi2\_dof}, \code{n\_distinct}, \code{fit}, \code{t\_max}
+\end{algorithmic}
+\end{algbox}
+
+\subsection{\texorpdfstring{\code{bartlett\_draws}}{bartlett\_draws}}
+\label{app:bartlettalg}
+
+\begin{algbox}{\code{bartlett\_draws}.\label{alg:bartlett}}
+\begin{algorithmic}[1]
+\Require exact $\rho$; $K$ lags; $N$; number of draws
+\State $M\gets K+\lceil20\max_it_i/\dt\rceil$; $\rho_k$ for $k=0..M$
+\State mean$_h\gets\rho_h-b(1-\rho_h)$, $b=2\sum_ia_it_i/T$ (\code{mean\_shift})
+\For{each draw}
+  \State $W_k\sim\mathcal N(0,1)$, $k=1..M$; $V_k\gets W_{|k|}$ for $k=-M..M$, $V_0\gets0$
+  \State $y_h\gets\sum_kV_k\,\rho_{|h-k|}$ \Comment{FFT convolution}
+  \State $\Chat_h\gets{\rm mean}_h+(y_h-\rho_hy_0)/\sqrt N$, $h=0..K-1$
+\EndFor
+\end{algorithmic}
+\end{algbox}
+
+% =====================================================================
+\bibliography{references}
+
+\end{document}

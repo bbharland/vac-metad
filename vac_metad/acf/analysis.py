@@ -1,8 +1,10 @@
 import numpy as np
 from scipy.optimize import curve_fit, least_squares
+from scipy.signal import fftconvolve
 
 from ..dataclass import DataClass
 from ..math import weighted_linear_fit, running_trapezoid
+from .toy import toy_model, bartlett_draws
 
 """
 See claude/2026.11.acf-analysis/acf.analysis.md
@@ -91,25 +93,35 @@ def fit_slow_exponential(
              (the consistent weight for ln C).  Points with C <= 0 are
              dropped, which biases it upward in a noisy tail.
     unit_amplitude : force a_1 = 1 (the fit then goes through C(0) = 1)
-    noise_factor : multiplies the Bartlett sigma_C, see acf_sigma
+    noise_factor : multiplies the Bartlett sigma_C, see acf_sigma; also
+        scales the sandwich errors
 
     Returns
     -------
-    DataClass with a1, t1, a1_err, t1_err, t_min, t_max, num_points.
-    The errors assume independent noise per lag and are too small for real
-    ACFs.
+    DataClass with
+        a1, t1 : fitted slow mode
+        a1_err, t1_err : sandwich errors (main errors).  The fit itself is
+            unchanged (diagonal weights); its linear response G = d(a1, t1)/dC_hat
+            is combined with the full Bartlett covariance of C_hat over the
+            window, Cov = G Sigma G^T (see sandwich_cov).  NaN if
+            acf.num_frames is None.  Gaussian u assumed: for a two-state u the
+            excursion term is missing, so they are still too small (~4-5x).
+        a1_t1_corr : correlation of (a1, t1) from the sandwich
+        a1_fit_err, t1_fit_err : the fit's own (diagonal) errors.  They treat
+            every lag as independent and are 4-40x too small.
+        t_min, t_max, num_points : fit window
     """
     t_min, t_max = fit_window(acf, t_min, t_max, k_sigma, t_min_frac, noise_factor)
     sigma = acf_sigma(acf, noise_factor)
     sel = (acf.t >= t_min) & (acf.t <= t_max)
     t, c = acf.t[sel], acf.ct[sel]
-    s = None if sigma is None else sigma[sel]
+    s = np.ones_like(c) if sigma is None else sigma[sel]
 
     # log-linear fit (also the starting guess for the nonlinear fit)
     pos = c > 0.0
     if pos.sum() < 2:
         raise ValueError("fewer than 2 positive C values in the fit window")
-    s_log = None if s is None else s[pos] / c[pos]
+    s_log = None if sigma is None else s[pos] / c[pos]
     slope, icpt, cov = weighted_linear_fit(
         t[pos], np.log(c[pos]), s_log, through_origin=unit_amplitude
     )
@@ -123,7 +135,7 @@ def fit_slow_exponential(
         else:
             f = lambda t, a, k: a * np.exp(-k * t)
             p0 = [a, k]
-        p, pcov = curve_fit(f, t, c, p0=p0, sigma=s, absolute_sigma=s is not None)
+        p, pcov = curve_fit(f, t, c, p0=p0, sigma=s, absolute_sigma=sigma is not None)
         if unit_amplitude:
             k, k_err = p[0], np.sqrt(pcov[0, 0])
         else:
@@ -131,15 +143,109 @@ def fit_slow_exponential(
     elif method != "log":
         raise ValueError("method must be 'nonlinear' or 'log'")
 
+    # sandwich: G = d(a, k)/dC_j, then Cov(a, k) = G Sigma G^T
+    G = slow_fit_response(t, c, s, a, k, method, unit_amplitude)
+    i0 = int(np.flatnonzero(sel)[0])
+    V = sandwich_cov(acf, G, i0, a, 1.0 / k, k_sigma, noise_factor)
+    # (a, k) -> (a, t1 = 1/k): dt1 = -dk / k^2
+    a1_err = np.sqrt(V[0, 0])
+    t1_err = np.sqrt(V[1, 1]) / k**2
+    with np.errstate(invalid="ignore", divide="ignore"):
+        corr = -V[0, 1] / np.sqrt(V[0, 0] * V[1, 1])
+
     return DataClass(
         a1=a,
         t1=1.0 / k,
-        a1_err=a_err,
-        t1_err=k_err / k**2,
+        a1_err=a1_err,
+        t1_err=t1_err,
+        a1_t1_corr=corr,
+        a1_fit_err=a_err,
+        t1_fit_err=k_err / k**2,
         t_min=t_min,
         t_max=t_max,
         num_points=int(sel.sum()),
     )
+
+
+def slow_fit_response(t, c, s, a, k, method="nonlinear", unit_amplitude=False):
+    """Linear response of the slow-tail fit to the data, G = d(a, k)/dC_j.
+
+    t, c, s : lags, C_hat and sigma in the fit window
+    a, k : fitted amplitude and rate (k = 1/t_1)
+
+    'nonlinear' : G = (J^T W J)^-1 J^T W, J = d(a e^{-kt})/d(a, k), W = 1/s^2.
+    'log'       : the straight-line fit of ln C with W = C^2/s^2, chained with
+                  d ln C_j = dC_j / C_j; dropped points (C <= 0) get G = 0.
+
+    Returns G, shape (2, num_points), rows (da, dk); the da row is zero with
+    unit_amplitude.
+    """
+    G = np.zeros((2, t.size))
+    if method == "nonlinear":
+        e = np.exp(-k * t)
+        J = (-a * t * e)[:, None] if unit_amplitude else np.column_stack([e, -a * t * e])
+        w = 1.0 / s**2
+        rows = np.linalg.solve(J.T @ (w[:, None] * J), (w[:, None] * J).T)
+        G[2 - rows.shape[0]:] = rows
+    else:
+        pos = c > 0.0
+        tp = t[pos]
+        X = tp[:, None] if unit_amplitude else np.column_stack([tp, np.ones_like(tp)])
+        w = c[pos] ** 2 / s[pos] ** 2
+        B = np.linalg.solve(X.T @ (w[:, None] * X), (w[:, None] * X).T) / c[pos]
+        G[1, pos] = -B[0]  # k = -slope
+        if not unit_amplitude:
+            G[0, pos] = a * B[1]  # a = exp(intercept)
+    return G
+
+
+def bartlett_rho(acf, a1, t1, k_sigma=3.0, noise_factor=1.0, n_tail=10.0, max_lags=2**22):
+    """Model of the true C for Bartlett's formula, on lags 0..M (frames).
+
+    C_hat up to the noise cutoff (fit_window's default t_max), where it is
+    well above the noise; a1 exp(-t/t1) beyond it, out to n_tail * t1 past
+    the data (at most max_lags lags in all).
+    """
+    dt = acf.frametime
+    _, t_cut = fit_window(acf, t_min=0.0, k_sigma=k_sigma, noise_factor=noise_factor)
+    i_cut = int(round(t_cut / dt))
+    M = acf.ct.size + int(np.ceil(n_tail * min(t1, 1e12) / dt))
+    M = int(min(M, max_lags))
+    rho = a1 * np.exp(-dt * np.arange(M + 1) / t1)
+    rho[: i_cut + 1] = acf.ct[: i_cut + 1]
+    return rho
+
+
+def sandwich_cov(acf, G, i0, a1, t1, k_sigma=3.0, noise_factor=1.0):
+    """Cov = G Sigma G^T, Sigma = Bartlett covariance of C_hat, without forming Sigma.
+
+    G : (p, n) response to C_hat at lags i0 .. i0 + n - 1 (frames).
+    a1, t1 : slow mode, used by bartlett_rho to extend C past the data.
+
+    Bartlett (Brockwell & Davis, Thm 7.2.1) in moving-average form:
+        Sigma_hl = (1/N) sum_{k>=1} A_hk A_lk,
+        A_hk = rho(k+h) + rho(k-h) - 2 rho(h) rho(k),
+    so G Sigma G^T = (1/N) Y Y^T with Y = G A, and each row of Y is
+        y(k) = (g*rho)(k) + (g*rho)(-k) - 2 rho(k) sum_h g(h) rho(h),
+    one FFT convolution per row: O(M log M), no n x n matrix.
+    Gaussian statistics; scaled by noise_factor^2.
+
+    Returns (p, p) array, or NaNs if acf.num_frames is None.
+    """
+    p, n = G.shape
+    if acf.num_frames is None:
+        return np.full((p, p), np.nan)
+    rho = bartlett_rho(acf, a1, t1, k_sigma, noise_factor)
+    M = rho.size - 1
+    if i0 + n - 1 > M:
+        raise ValueError("fit window extends past the rho model")
+    r = np.concatenate([rho[:0:-1], rho])  # rho(-M..M), index M <-> lag 0
+    g = np.zeros((p, i0 + n))
+    g[:, i0:] = G  # g(h) on lags 0 .. i0 + n - 1
+    z = fftconvolve(g, r[None, :], axes=1)  # z[:, M + m] = (g*rho)(m)
+    k = np.arange(1, M + 1)
+    Y = z[:, M + k] + z[:, M - k] - 2.0 * rho[k] * (g @ rho[: i0 + n])[:, None]
+    return noise_factor**2 * (Y @ Y.T) / acf.num_frames
 
 
 def sokal_window(running, frametime, c_window):
@@ -199,7 +305,7 @@ def acf_timescales(acf, c_window=5.0, **fit_kwargs):
         tau_int : tail-corrected integral of C (preferred)
         t1 : slowest timescale in u (= tau_exp), from the slow-tail fit
         a1 : slow-mode weight (fit intercept)
-        a1_err, t1_err : single-fit errors (optimistic)
+        a1_err, t1_err : sandwich errors (Gaussian u), see fit_slow_exponential
         purity : tau_int / t1, an upper bound on a1 (equal to it when the
             fast modes are negligibly short)
         t_min, t_max : slow-tail fit window
@@ -249,7 +355,10 @@ def slow_mode_analysis(acf, c_window_R=8.0, split_window=None, **fit_kwargs):
     -------
     DataClass with
         a1, t1 : slow mode (a1 from the local fit if split_window)
-        a1_tail : a1 from the full tail fit
+        a1_err, t1_err : sandwich errors of a1 and t1 (from the fits that give
+            them), see fit_slow_exponential.  Gaussian u; NaN if num_frames is
+            None.  Errors of tau_R, gap, tau_int: slow_mode_errors.
+        a1_tail, a1_tail_err : a1 from the full tail fit, and its sandwich error
         tau_R, R_window : fast timescale and its window W
         tau_R_resolved : 1.0 if R(dt)/(1 - a_1) > 1/e, else 0.0 (then tau_R ~ dt/2
             is only an upper bound, gap only a lower bound)
@@ -262,13 +371,13 @@ def slow_mode_analysis(acf, c_window_R=8.0, split_window=None, **fit_kwargs):
     fit = fit_slow_exponential(acf, **fit_kwargs)
     t1 = fit.t1
     if split_window is None:
-        a1 = fit.a1
+        a1, a1_err = fit.a1, fit.a1_err
         R = acf.ct - a1 * np.exp(-acf.t / t1)
     else:
         t_lo, t_hi = split_window
         loc_kwargs = {**fit_kwargs, "t_min": t_lo, "t_max": t_hi}
         loc = fit_slow_exponential(acf, **loc_kwargs)
-        a1 = loc.a1
+        a1, a1_err = loc.a1, loc.a1_err
         R = acf.ct - a1 * np.exp(-acf.t / loc.t1)
 
     w = 1.0 - a1
@@ -288,8 +397,11 @@ def slow_mode_analysis(acf, c_window_R=8.0, split_window=None, **fit_kwargs):
 
     return DataClass(
         a1=a1,
+        a1_err=a1_err,
         a1_tail=fit.a1,
+        a1_tail_err=fit.a1_err,
         t1=t1,
+        t1_err=fit.t1_err,
         tau_R=tau_R,
         R_window=t_R,
         tau_R_resolved=float(resolved),
@@ -299,6 +411,74 @@ def slow_mode_analysis(acf, c_window_R=8.0, split_window=None, **fit_kwargs):
         t_min=fit.t_min,
         t_max=fit.t_max,
         R=R,
+    )
+
+
+SLOW_MODE_ERROR_FIELDS = ("a1", "a1_tail", "t1", "tau_R", "gap", "tau_int")
+
+
+def slow_mode_errors(acf, num_draws=200, seed=0, sm=None, **kwargs):
+    """Parametric-bootstrap errors of slow_mode_analysis.
+
+    1. Fit: sm = slow_mode_analysis(acf, **kwargs) (or pass sm).
+    2. Model: C_m(t) = a1 exp(-t/t1) + (1 - a1) exp(-t/tau_R), which has the
+       fitted a1, t1, tau_R and tau_int = a1 t1 + (1 - a1) tau_R.  Bartlett
+       noise depends on C mainly through int C^2, which the slow mode
+       dominates, so the shape of the fast part matters little.
+    3. num_draws Bartlett draws of C_hat from C_m (bartlett_draws, same lags,
+       frametime and num_frames as acf), with the deviations scaled by
+       kwargs' noise_factor (default 1).
+    4. slow_mode_analysis(draw, **kwargs) on each; the errors are the sds.
+
+    Cost: one slow_mode_analysis per draw (about 10 ms each on the toy).
+
+    Gaussian u assumed (like the sandwich errors): for a two-state u, pass
+    noise_factor to inflate the noise.
+
+    Parameters
+    ----------
+    acf : ACF DataClass (t, ct, frametime, num_frames, optional ct_err)
+    num_draws : number of synthetic ACFs
+    seed : seed for the draws
+    sm : optional result of slow_mode_analysis(acf, **kwargs), to skip step 1
+    kwargs : passed to slow_mode_analysis (split_window, noise_factor, ...)
+
+    Returns
+    -------
+    DataClass with, for a1, a1_tail, t1, tau_R, gap, tau_int: the sd over the
+    draws, under the same names; num_ok, the number of draws analysed (draws
+    whose fits fail are skipped).
+    """
+    if acf.num_frames is None:
+        raise ValueError("slow_mode_errors needs acf.num_frames")
+    if sm is None:
+        sm = slow_mode_analysis(acf, **kwargs)
+    if 0.0 < sm.a1 < 1.0 and sm.tau_R > 0.0:
+        coeffs, timescales = (sm.a1, 1.0 - sm.a1), (sm.t1, sm.tau_R)
+    else:
+        coeffs, timescales = (1.0,), (sm.t1,)
+    model = toy_model(acf.frametime, acf.t.size, acf.num_frames, coeffs, timescales)
+    b = bartlett_draws(model, num_draws, rng=np.random.default_rng(seed))
+    nf = kwargs.get("noise_factor", 1.0)
+
+    out = {k: [] for k in SLOW_MODE_ERROR_FIELDS}
+    for ct in b.draws:
+        d = DataClass(
+            t=acf.t, ct=b.mean + nf * (ct - b.mean),
+            frametime=acf.frametime, num_frames=acf.num_frames,
+        )
+        try:
+            r = slow_mode_analysis(d, **kwargs)
+        except (RuntimeError, ValueError):
+            continue
+        for k in SLOW_MODE_ERROR_FIELDS:
+            out[k].append(getattr(r, k))
+    num_ok = len(out["a1"])
+    if num_ok < 2:
+        raise RuntimeError(f"only {num_ok} of {num_draws} draws could be analysed")
+    return DataClass(
+        **{k: float(np.nanstd(v, ddof=1)) for k, v in out.items()},
+        num_ok=num_ok,
     )
 
 

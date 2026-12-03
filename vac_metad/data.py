@@ -179,6 +179,8 @@ class SimulationData(DataHandles):
         # Extracted simulation data
         "dihedrals.npy",
         "features.npy",
+        "solvent_features.npy",  # (n, 19) raw solvent features
+        "features_solvent.npy",  # (n, 64) = 45 distances + 19 z-scored solvent
         "psi.npy",
         "cvs.npy",
         # SRV

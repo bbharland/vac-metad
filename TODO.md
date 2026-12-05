@@ -1,0 +1,3 @@
+* Recrossings:  both rates come out too high, and by the same factor. With a sharp dividing surface, every recrossing counts as a transition. Over a long run, the 0→1 and 1→0 counts still balance each other, so q stays correct. Their sum k is inflated, though, so τ_rxn comes out too short. This is the transition-state-theory overestimate, with transmission coefficient κ < 1.
+
+Chandler's approach fixes this. The flux-correlation rate k(t) falls quickly over a molecular transient and then reaches a plateau. The plateau is the true rate, and it corresponds to segments that commit to the other state, crossing exactly once. Core-based (committed) state definitions do the same thing in practice.
